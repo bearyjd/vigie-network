@@ -129,6 +129,47 @@ podman run --rm --user 10001:10001 --memory 512m -v <backup-dir>:/out:U \
 # add --no-manifest to `verify` only for a manual copy that has no manifest
 ```
 
+`vigie-backup` only reads. A one-shot container that WRITES to a live volume (a `sqlite3` shell, a
+migration, a repair) must not run while the API runs: write through `podman exec` in the API
+container, or stop the API first. A second writer on the same files can detach the API's WAL, so
+its later writes go to a file other readers no longer see (seen on a standby; not reproduced in a
+test).
+
+The pipeline logs WARNING `prune_deferred_repeatedly` after 20 `prune_deferred
+reason=overrides_changed` passes without a completed prune pass in between (passes skipped for
+another reason, such as `prune_skipped`, neither count nor reset it). The count lives in memory: a
+pipeline that restarts before 20 such passes never warns. The retired-MAC prune then deletes
+nothing; it fails closed and loses nothing, but it does not clear on its own. Verified cause: the
+pipeline (read-only mount) sees `overrides.db` with a `-shm` it cannot write and no live process
+attached to the on-disk `-wal`/`-shm`, so SQLite moves `data_version` on every read. Two states
+produce that; tell them apart first.
+
+**Do NOT gracefully stop or restart the API** while you investigate: `podman stop`,
+`podman restart`, `podman compose restart` and `systemctl restart` are all graceful. On a detached
+WAL the API's shutdown checkpoint may write stale data over the file (UNVERIFIED).
+
+1. **The API is running on a detached WAL.** How to tell: the API process still holds file
+   descriptors to `overrides.db-wal (deleted)` (`podman exec <api> ls -l /proc/1/fd`, or
+   `ls -l /proc/<api-pid>/fd` from the host; UNVERIFIED that PID 1 is the API process in every
+   image). Every owner decision written since the detach exists ONLY in that unlinked WAL: killing
+   the API discards all of them permanently. In this order:
+   1. Note or export those decisions through the still-running API (GUI or API reads) so they can
+      be re-entered.
+   2. Take a read-only backup with `vigie-backup backup` and `verify` it (above). It reads the
+      on-disk file, which does not hold those decisions either.
+   3. Kill the API (`podman kill <api>`: its default signal is SIGKILL), not a stop.
+   4. Check the file's integrity (`vigie-backup backup` into a fresh directory runs
+      `integrity_check` on its copy) before starting the API again, then re-enter the decisions
+      from step 1. That the restarted API reattaches and the warning stops is UNVERIFIED.
+2. **No live holder, and the `-shm` cannot be written.** Nothing has the API's descriptors to a
+   deleted WAL: the API is down, or crashed and left a 0-byte `-wal` and a `-shm` behind. The
+   pipeline can never write the `-shm` (its mount is read-only), so the cure is an API attached
+   to the on-disk files. A restart does not help if the API itself cannot write the `-shm` or
+   `-wal` (for example files created by a one-shot container under another uid): with the API
+   stopped, check `podman unshare ls -ln` on the volume and give `overrides.db`, `-wal` and `-shm`
+   back to uid 10001 (`podman unshare chown 10001:10001 ...`, mode 0600), then start the API
+   (UNVERIFIED end to end; the flap itself is verified in a test and in the server image).
+
 A host directory you own appears as uid 0 inside the container, so the owner check would refuse
 it: the `:U` option gives the directory to uid 10001 for the run (or run `podman unshare chown
 10001:10001 <backup-dir>` once). The files it writes then belong to a host subuid, so `verify` also

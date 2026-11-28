@@ -76,7 +76,9 @@ def test_an_unreadable_overrides_db_while_off_logs_nothing_about_the_prune(data,
     with caplog.at_level(logging.DEBUG, logger="vigie_pipeline"):
         _off(data)
     assert rows(data) == 1
-    assert not [r for r in caplog.records if "prune" in r.getMessage()]
+    assert not [
+        r for r in caplog.records if "prune" in str(r.msg)
+    ]  # not the path: it may say prune
     assert (
         len(
             [
@@ -99,7 +101,9 @@ def test_a_failed_batch_read_with_the_flag_off_logs_nothing_about_the_prune(data
     with caplog.at_level(logging.DEBUG, logger="vigie_pipeline"), pytest.raises(ShardReadError):
         _off(data)
     assert rows(data) == 1
-    assert not [r for r in caplog.records if "prune" in r.getMessage()]
+    assert not [
+        r for r in caplog.records if "prune" in str(r.msg)
+    ]  # not the path: it may say prune
 
 
 @pytest.mark.parametrize(
