@@ -67,9 +67,11 @@ class _OverridesRead:
 
 
 class _DeferralWatch:
-    """Consecutive `overrides_changed` deferrals in this process: a run of PRUNE_DEFER_WARN_AFTER
-    logs one WARNING (a count, never an id) so a prune that can never finish is not silent. Only
-    a pass that passes its commit-time re-check ends the run. It decides nothing."""
+    """`overrides_changed` deferrals in this process since the last completed pass (one that got
+    past its commit-time re-check): PRUNE_DEFER_WARN_AFTER of them log one WARNING (a count, never
+    an id) so a prune that can never finish is not silent. A completed pass restarts the count and
+    re-arms the WARNING; a pass skipped for another reason neither counts nor resets. In memory
+    only. It decides nothing."""
 
     def __init__(self) -> None:
         self.run = 0
@@ -83,6 +85,7 @@ class _DeferralWatch:
 
     def settled(self) -> None:
         self.run = 0
+        self.warned = False
 
 
 _DEFERRALS = _DeferralWatch()  # process-wide by design: the run spans passes

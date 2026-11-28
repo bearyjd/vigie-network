@@ -112,14 +112,15 @@ see `docs/monitoring.md`).
   - Re-check. The protected set is read on a connection opened for the prune alone (no earlier
     stage's open cursor can hold its `PRAGMA data_version` still), with the file's st_dev/st_ino
     taken before the open. Inside the write lock, after the deletes and before `COMMIT`, both are
-    read again: a commit, removal or replacement since, or an inability to ask, rolls the whole
-    pass back and logs `prune_deferred reason=overrides_changed`. 20 deferrals in a row log one
-    WARNING `prune_deferred_repeatedly count=N` per process (a pass that gets past the re-check
-    restarts the run). Verified cause of a never-ending run: `overrides.db` with a `-shm` the
-    pipeline cannot write and no live process attached to it (e.g. a 0-byte `-wal` left by a killed
-    or detached writer); SQLite then moves `data_version` on every read. That state cannot tell a
-    stopped API from one still running on a detached WAL, so deferring is the intended fail-closed
-    behaviour; see docs/deploy.md for the fix.
+    read again: a commit, removal or replacement since, or an inability to ask, rolls the whole pass
+    back and logs `prune_deferred reason=overrides_changed`. 20 such deferrals without a completed
+    pass in between log WARNING `prune_deferred_repeatedly count=N` (in memory, per process; a
+    completed pass restarts the count and re-arms the warning; a pass skipped for another reason
+    neither counts nor resets). Verified cause of a never-ending run: `overrides.db` with a `-shm`
+    the pipeline cannot write and no live process attached to it (e.g. a 0-byte `-wal` left by a
+    killed or detached writer); SQLite then moves `data_version` on every read. That state cannot
+    tell a stopped API from one still running on a detached WAL, so deferring is the intended
+    fail-closed behaviour; see docs/deploy.md for the fix.
   - Protected (never pruned): devices that `overrides.db` refers to (named or grouped, marked
     essential, targeted by an identity rule, named by an incident decision or a candidate
     decision, on either end of any identity merge or link, undone or revoked ones included) and

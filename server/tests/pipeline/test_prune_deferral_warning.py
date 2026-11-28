@@ -1,5 +1,6 @@
-"""A prune that defers (`overrides_changed`) pass after pass says so once: one WARNING per process
-after 20 in a row, a count and never an id; a pass that gets past its re-check restarts the run.
+"""A prune that defers (`overrides_changed`) pass after pass says so once: one WARNING after 20
+deferrals without a completed pass, a count and never an id. A completed pass (one that got past
+its re-check) restarts the count and re-arms the WARNING; a skipped pass neither counts nor resets.
 
 It also pins the fail-closed deferral in the real flap condition: overrides.db with a 0-byte -wal
 and a -shm this reader cannot write, no live process attached. SQLite then moves
@@ -84,7 +85,7 @@ def test_twenty_deferrals_in_a_row_warn_once_with_a_count_only(data, caplog):
         (warning,) = _warnings(caplog)
         for _ in range(30):
             prune(data)
-    assert len(_warnings(caplog)) == 1  # once per process
+    assert len(_warnings(caplog)) == 1  # once per run
     assert warning.levelno == logging.WARNING
     assert warning.fields == {"count": 20}  # a count, never an id
     assert not any(m in caplog.text or d in caplog.text for m, d in macs.items())
@@ -118,6 +119,40 @@ def test_a_pass_that_is_not_deferred_restarts_the_count(data, monkeypatch, caplo
         assert _warnings(caplog) == []
         deferred_passes(1)  # 20 since the reset: the threshold counts from there
         assert len(_warnings(caplog)) == 1
-        assert prune(data) == 1
+        assert prune(data) == 1  # a completed pass re-arms the warning
         deferred_passes(20)
-    assert len(_warnings(caplog)) == 1  # once per process, a reset in between included
+    assert [r.fields for r in _warnings(caplog)] == [{"count": 20}] * 2  # a second run warns again
+
+
+@pytest.mark.parametrize("skip", ["missing_overrides", "unusable_overrides"])
+def test_a_skipped_pass_neither_counts_nor_resets(data, monkeypatch, caplog, skip):
+    """Not strictly "in a row": a pass skipped for another reason leaves the count alone."""
+    retire(data)
+    path = migrated_overrides(data.root)
+    aside = path.with_name("aside.db")
+    real = prune_module.protected_device_ids
+    tokens = iter(range(100))
+
+    def read_then_commit(conn):
+        protected = real(conn)
+        writer = sqlite3.connect(path)
+        writer.execute(UNRELATED, (f"t{next(tokens)}",))
+        writer.commit()
+        writer.close()
+        return protected
+
+    monkeypatch.setattr(prune_module, "protected_device_ids", read_then_commit)
+    with caplog.at_level(logging.INFO, logger="vigie_pipeline"):
+        for _ in range(19):
+            assert prune(data) == 0
+        path.rename(aside)
+        if skip == "unusable_overrides":
+            path.write_bytes(b"not a database" * 100)
+        for _ in range(5):
+            assert prune(data) == 0  # skipped: not a deferral
+        assert _warnings(caplog) == []  # did not count
+        path.unlink(missing_ok=True)
+        aside.rename(path)
+        assert prune(data) == 0  # the 20th deferral: the skips did not reset the count
+    assert [r.fields for r in _warnings(caplog)] == [{"count": 20}]
+    assert rows(data) == 1

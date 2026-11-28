@@ -40,7 +40,7 @@ RETIRED_MAC_RETENTION_S = 90 * 86400
 # erases the stamps without a trace)
 PRUNE_CLOCK_WARN_S = 7 * 86400
 PRUNE_CLOCK_WARN_REPEAT_S = 86400  # ... and then at most this often
-# consecutive `prune_deferred reason=overrides_changed` passes that log one WARNING per process
+# `prune_deferred reason=overrides_changed` passes without a completed pass that log one WARNING
 PRUNE_DEFER_WARN_AFTER = 20
 RETIRED_BACKFILL_INTERVAL_S = 86400
 # a retirement stamped further ahead of the server clock than this (a batch received under a
