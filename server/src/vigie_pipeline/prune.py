@@ -15,6 +15,7 @@ from vigie_pipeline.config import (
     PRUNE_BATCH_ROWS,
     PRUNE_CLOCK_WARN_REPEAT_S,
     PRUNE_CLOCK_WARN_S,
+    PRUNE_DEFER_WARN_AFTER,
     RETIRED_MAC_RETENTION_S,
 )
 from vigie_pipeline.logs import log
@@ -65,6 +66,28 @@ class _OverridesRead:
             return True
 
 
+class _DeferralWatch:
+    """Consecutive `overrides_changed` deferrals in this process: a run of PRUNE_DEFER_WARN_AFTER
+    logs one WARNING (a count, never an id) so a prune that can never finish is not silent. Only
+    a pass that passes its commit-time re-check ends the run. It decides nothing."""
+
+    def __init__(self) -> None:
+        self.run = 0
+        self.warned = False
+
+    def deferred(self) -> None:
+        self.run += 1
+        if self.run >= PRUNE_DEFER_WARN_AFTER and not self.warned:
+            self.warned = True
+            log(logger, logging.WARNING, "prune_deferred_repeatedly", count=self.run)
+
+    def settled(self) -> None:
+        self.run = 0
+
+
+_DEFERRALS = _DeferralWatch()  # process-wide by design: the run spans passes
+
+
 def _open_overrides_read(path: Path, *, quiet: bool = False) -> _OverridesRead:
     """The identity is taken BEFORE the open: a file swapped in between is seen as moved. This
     connection is opened here for the prune alone, so no cursor an earlier stage left open on the
@@ -112,6 +135,7 @@ def prune_retired_macs(
         pruned = _delete_retired_rows(inv, read, protected, now)
     except _OverridesMoved:
         log(logger, logging.INFO, "prune_deferred", reason="overrides_changed")
+        _DEFERRALS.deferred()
         return 0
     except (sqlite3.Error, OverridesNotUsable) as exc:  # busy, locked, unusable: skip the pass
         log(logger, logging.ERROR, "prune_skipped", error=str(exc))
@@ -286,6 +310,7 @@ def _delete_retired_rows(
             )
         if read.moved():
             raise _OverridesMoved  # immediate() rolls the DELETEs back
+    _DEFERRALS.settled()
     return pruned
 
 

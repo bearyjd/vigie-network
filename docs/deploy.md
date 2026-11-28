@@ -129,6 +129,21 @@ podman run --rm --user 10001:10001 --memory 512m -v <backup-dir>:/out:U \
 # add --no-manifest to `verify` only for a manual copy that has no manifest
 ```
 
+`vigie-backup` only reads. A one-shot container that WRITES to a live volume (a `sqlite3` shell, a
+migration, a repair) must not run while the API runs: write through `podman exec` in the API
+container, or stop the API first. A second writer on the same files can detach the API's WAL, so
+its later writes go to a file other readers no longer see (seen on a standby; not reproduced in a
+test).
+
+The pipeline logging WARNING `prune_deferred_repeatedly` (20 `prune_deferred
+reason=overrides_changed` in a row) means the retired-MAC prune deletes nothing until
+`overrides.db` is readable reliably again. Verified cause: a `-shm` the pipeline cannot write with
+no live process attached to it, for example after a detached WAL. It fails closed and loses
+nothing, but it does not clear on its own. Restarting the API should clear it (UNVERIFIED). Do not
+use a normal stop on an API running on a detached WAL: its shutdown checkpoint may write stale data
+over the file (UNVERIFIED). Kill the API container instead, then check the file with
+`vigie-backup backup` (it runs `integrity_check` on the copy it makes) before starting the API again.
+
 A host directory you own appears as uid 0 inside the container, so the owner check would refuse
 it: the `:U` option gives the directory to uid 10001 for the run (or run `podman unshare chown
 10001:10001 <backup-dir>` once). The files it writes then belong to a host subuid, so `verify` also
