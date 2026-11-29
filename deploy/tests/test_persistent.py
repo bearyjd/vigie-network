@@ -274,7 +274,7 @@ def compose_health():
 
 class HealthTimingTests(unittest.TestCase):
     def test_check_timeout_tolerates_a_short_stall(self):
-        # A single check was observed to take about 13 s during a short disk stall.
+        # Check runs of about 13 s during a short disk stall got a working ingest killed.
         for role in ROLES:
             self.assertGreaterEqual(quadlet_health(role)["Timeout"], 15, role)
             self.assertGreaterEqual(quadlet_health(role)["Retries"], 4, role)
@@ -287,12 +287,21 @@ class HealthTimingTests(unittest.TestCase):
             )
 
     def test_a_hung_service_is_still_killed_within_five_minutes(self):
+        files = render.render(config())
         for role in ROLES:
+            unit = files[f"vigie_test-{role}.container"]
+            self.assertIn("\nHealthOnFailure=kill\n", unit, role)
             health = quadlet_health(role)
-            worst = health["Retries"] * (health["Interval"] + health["Timeout"])
+            # One check already in flight when the hang starts, then every retry.
+            worst = health["Timeout"] + health["Retries"] * (
+                health["Interval"] + health["Timeout"]
+            )
             if role == "pipeline":
                 # The heartbeat must first go stale before any check can fail.
-                worst += healthcheck.FRESH_FACTOR * healthcheck.DEFAULT_INTERVAL_S
+                interval = re.search(
+                    r"^Environment=VIGIE_PIPELINE_INTERVAL_S=(\d+)$", unit, re.M
+                )
+                worst += healthcheck.FRESH_FACTOR * int(interval.group(1))
             self.assertLessEqual(worst, 300, role)
 
     def test_compose_and_quadlet_timings_match(self):
