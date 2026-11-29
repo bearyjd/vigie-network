@@ -447,6 +447,37 @@ See [the API contract](api.md) for identity decisions and version guards.
   pipeline restarts until ingest has created the schema).
 
 Healthy on a fresh stack therefore takes a couple of minutes, not seconds.
+
+Every service is checked every 30 s with a 15 s timeout and 4 retries, the same in `compose.yaml`
+and in the rendered quadlets. The quadlets kill a service that becomes unhealthy
+(`HealthOnFailure=kill`); `compose.yaml` sets no such action, so there it is only marked unhealthy.
+
+The timeout and retries absorb short disk stalls on a CPU-limited container, where merely starting
+the check process is slow. On the pilot standby (Podman 4.9.3), check runs that overran the old 5 s
+timeout took up to about 40 s end to end, and a working ingest was killed by runs of under 15 s. Some
+runs exceeded 15 s, but never more than two in a row for one container.
+
+On a responsive host a hung ingest or api becomes unhealthy within about 3.5 minutes (a check already
+in flight, then 4 x (30 s + 15 s)). A wedged pipeline takes about 5 minutes at the default
+`VIGIE_PIPELINE_INTERVAL_S=30`, because its heartbeat must first be older than 3 intervals; a longer
+interval adds to that. These are estimates, not upper bounds: Podman 4.9.3 does not interrupt a check
+that overruns, it counts it as failed after it returns, so a stalled host delays detection further.
+The script's own 3 s network timeout applies to each blocking socket operation.
+
+An already deployed install does not pick up new values by itself. With compose, recreate the
+containers (`podman-compose down`, without `-v`, then `podman-compose up -d`). With quadlets that
+were edited by hand, such as a standby, change only these two lines in each of
+`<namespace>-ingest.container`, `<namespace>-pipeline.container` and `<namespace>-api.container`
+(do not overwrite hand-edited files with a fresh render):
+
+```
+HealthTimeout=5s    ->  HealthTimeout=15s
+HealthRetries=3     ->  HealthRetries=4
+```
+
+Then, as the service user, run `systemctl --user daemon-reload` and restart the three
+`<namespace>-<role>.service` units. No image rebuild is needed.
+
 `podman-compose logs -f pipeline` shows `run_complete` and `run_failed` records. Ingest's pre-auth
 limiter keys on the peer address, so check the rootless network mode keeps the real source address
 (`podman info --format '{{.Host.RootlessNetworkCmd}}'`).

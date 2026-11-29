@@ -274,8 +274,8 @@ def render(config: dict) -> dict[str, str]:
             ]
         lines += [
             "HealthInterval=30s",
-            "HealthTimeout=5s",
-            "HealthRetries=3",
+            "HealthTimeout=15s",
+            "HealthRetries=4",
             "HealthOnFailure=kill",
             "[Service]",
             "Restart=on-failure",

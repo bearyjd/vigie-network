@@ -1,6 +1,7 @@
 """Behavioral contracts for an inert persistent deployment renderer."""
 
 import importlib.util
+import re
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,15 @@ SPEC = importlib.util.spec_from_file_location(
 render = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = render
 SPEC.loader.exec_module(render)
+
+
+HEALTH_SPEC = importlib.util.spec_from_file_location(
+    "persistent_healthcheck", Path(__file__).parents[1] / "healthcheck.py"
+)
+healthcheck = importlib.util.module_from_spec(HEALTH_SPEC)
+HEALTH_SPEC.loader.exec_module(healthcheck)
+
+ROLES = ("ingest", "pipeline", "api")
 
 
 def config(**updates):
@@ -237,6 +247,67 @@ class StopGraceTests(unittest.TestCase):
             text = render.render(config())[f"vigie_test-{role}.container"]
             self.assertNotIn("--stop-timeout", text)
             self.assertIn("TimeoutStopSec=45", text)
+
+
+def quadlet_health(role):
+    text = render.render(config())[f"vigie_test-{role}.container"]
+    return {
+        key: int(re.search(rf"^Health{key}=(\d+)s?$", text, re.M).group(1))
+        for key in ("Interval", "Timeout", "Retries")
+    }
+
+
+def compose_health():
+    text = (Path(__file__).parents[1] / "compose.yaml").read_text()
+    result = {}
+    for role in ROLES:
+        service = re.search(rf"^  {role}:\n((?:    .*\n|\n)+)", text, re.M).group(1)
+        block = service.split("    healthcheck:\n", 1)[1]
+        result[role] = {
+            key.title(): int(
+                re.search(rf"^      {key}: (\d+)s?$", block, re.M).group(1)
+            )
+            for key in ("interval", "timeout", "retries")
+        }
+    return result
+
+
+class HealthTimingTests(unittest.TestCase):
+    def test_check_timeout_tolerates_a_short_stall(self):
+        # Check runs of about 13 s during a short disk stall got a working ingest killed.
+        for role in ROLES:
+            self.assertGreaterEqual(quadlet_health(role)["Timeout"], 15, role)
+            self.assertGreaterEqual(quadlet_health(role)["Retries"], 4, role)
+
+    def test_probe_internal_timeout_stays_below_the_container_timeout(self):
+        # urllib's timeout is per blocking socket operation: connect, TLS, read.
+        for role in ROLES:
+            self.assertLess(
+                3 * healthcheck.TIMEOUT_S, quadlet_health(role)["Timeout"], role
+            )
+
+    def test_a_hung_service_is_still_killed_within_five_minutes(self):
+        files = render.render(config())
+        for role in ROLES:
+            unit = files[f"vigie_test-{role}.container"]
+            self.assertIn("\nHealthOnFailure=kill\n", unit, role)
+            health = quadlet_health(role)
+            # One check already in flight when the hang starts, then every retry.
+            worst = health["Timeout"] + health["Retries"] * (
+                health["Interval"] + health["Timeout"]
+            )
+            if role == "pipeline":
+                # The heartbeat must first go stale before any check can fail.
+                interval = re.search(
+                    r"^Environment=VIGIE_PIPELINE_INTERVAL_S=(\d+)$", unit, re.M
+                )
+                worst += healthcheck.FRESH_FACTOR * int(interval.group(1))
+            self.assertLessEqual(worst, 300, role)
+
+    def test_compose_and_quadlet_timings_match(self):
+        self.assertEqual(
+            compose_health(), {role: quadlet_health(role) for role in ROLES}
+        )
 
 
 class QuadletCompatTests(unittest.TestCase):
