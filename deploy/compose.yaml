@@ -109,8 +109,8 @@ services:
       # Ingest has no GET endpoint: a 4xx answer (405) over TLS means it is up; a 5xx never does.
       test: ["CMD", "python", "/usr/local/bin/healthcheck.py", "http", "8443", "/v1/batch", "--accept-4xx"]
       interval: 30s
-      timeout: 5s
-      retries: 3
+      timeout: 15s
+      retries: 4
       start_period: 15s
 
   pipeline:
@@ -169,8 +169,8 @@ services:
       # one is older than 3 x VIGIE_PIPELINE_INTERVAL_S (a failing or wedged loop goes unhealthy).
       test: ["CMD", "python", "/usr/local/bin/healthcheck.py", "fresh", "/tmp/vigie-pipeline.ok"]
       interval: 30s
-      timeout: 5s
-      retries: 3
+      timeout: 15s
+      retries: 4
       start_period: 120s
 
   api:
@@ -215,8 +215,8 @@ services:
     healthcheck:
       test: ["CMD", "python", "/usr/local/bin/healthcheck.py", "http", "8444", "/healthz"]
       interval: 30s
-      timeout: 5s
-      retries: 3
+      timeout: 15s
+      retries: 4
       start_period: 15s
 
 volumes:
