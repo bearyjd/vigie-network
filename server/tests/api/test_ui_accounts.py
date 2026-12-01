@@ -370,6 +370,7 @@ def test_failed_replace_leaves_old_file_and_no_temp(tmp_path: Path, monkeypatch)
         )
     assert path.read_bytes() == doc(line("bob")) and os.listdir(tmp_path) == ["users"]
     assert str(caught.value) == f"cannot write {path}: disk full"
+    assert type(caught.value) is ui_accounts.AccountsError
     assert caught.value.__suppress_context__
 
 
@@ -427,3 +428,61 @@ def test_failing_cleanup_does_not_hide_the_first_error(tmp_path: Path, monkeypat
     monkeypatch.setattr(ui_accounts.os, "unlink", fail("busy"))
     with pytest.raises(ui_accounts.AccountsError, match="disk full"):
         ui_accounts.write_accounts(tmp_path / "users", [_one()], expected=None)
+
+
+@pytest.mark.parametrize("step", ["sync", "close"])
+def test_failure_after_the_replace_says_the_file_was_replaced(
+    tmp_path: Path, monkeypatch, step: str
+) -> None:
+    path = tmp_path / "users"
+    path.write_bytes(doc(line("bob")))
+    real_fsync, real_close = os.fsync, os.close
+
+    def fail_on_directory(real):
+        def call(fd: int) -> None:
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+            if step == "close":
+                real(fd)
+            if is_dir:
+                raise OSError(5, "Input/output error")
+            if step == "sync":
+                real(fd)
+
+        return call
+
+    with monkeypatch.context() as patch:
+        if step == "sync":
+            patch.setattr(ui_accounts.os, "fsync", fail_on_directory(real_fsync))
+        else:
+            patch.setattr(ui_accounts.os, "close", fail_on_directory(real_close))
+        with pytest.raises(ui_accounts.UnsyncedError) as caught:
+            ui_accounts.write_accounts(path, [_one()], expected=doc(line("bob")))
+    assert str(caught.value) == (
+        f"replaced {path} but could not confirm it reached disk: Input/output error"
+    )
+    assert isinstance(caught.value, ui_accounts.AccountsError)
+    assert caught.value.__suppress_context__
+    assert path.read_bytes() == doc(line()) and os.listdir(tmp_path) == ["users"]
+
+
+def test_a_temp_file_that_fails_to_close_is_not_installed(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "users"
+    path.write_bytes(doc(line("bob")))
+    real = os.fdopen
+
+    class FailingClose:
+        def __init__(self, handle) -> None:
+            self.handle = handle
+
+        def __enter__(self):
+            return self.handle
+
+        def __exit__(self, *_exc) -> None:
+            self.handle.close()
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(ui_accounts.os, "fdopen", lambda *a: FailingClose(real(*a)))
+    with pytest.raises(ui_accounts.AccountsError, match="cannot write") as caught:
+        ui_accounts.write_accounts(path, [_one()], expected=doc(line("bob")))
+    assert type(caught.value) is ui_accounts.AccountsError
+    assert path.read_bytes() == doc(line("bob")) and os.listdir(tmp_path) == ["users"]

@@ -57,6 +57,10 @@ class ConflictError(AccountsError):
     """The file is no longer what the caller read, so nothing was written."""
 
 
+class UnsyncedError(AccountsError):
+    """The new file is in place, but it may not survive a power cut."""
+
+
 @dataclass(frozen=True)
 class ScryptParams:
     n: int
@@ -199,16 +203,17 @@ def _replace_file(dir_fd: int, path: Path, data: bytes) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temp, dir_fd=dir_fd)
         raise
-    os.fsync(dir_fd)
 
 
 def write_accounts(path: Path, accounts: Sequence[Account], *, expected: bytes | None) -> None:
     """Replace the whole file atomically, mode 0600.
 
     `expected` is the file's bytes as read earlier, None if it must not exist. Writers
-    hold a lock on the directory while they compare and replace.
+    hold a lock on the directory while they compare and replace. UnsyncedError means
+    the file was replaced; any other error means it was not.
     """
     data = render_accounts(accounts)
+    replaced = False
     try:
         dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
@@ -216,7 +221,13 @@ def write_accounts(path: Path, accounts: Sequence[Account], *, expected: bytes |
             if _current_bytes(dir_fd, path) != expected:
                 raise ConflictError(f"{path} changed since it was read; nothing written")
             _replace_file(dir_fd, path, data)
+            replaced = True
+            os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
     except OSError as exc:
+        if replaced:
+            raise UnsyncedError(
+                f"replaced {path} but could not confirm it reached disk: {_reason(exc)}"
+            ) from None
         raise AccountsError(f"cannot write {path}: {_reason(exc)}") from None

@@ -1,5 +1,6 @@
 """Entrypoint: `python -m vigie_api [serve opts]` and `python -m vigie_api tokens create|revoke`,
-`python -m vigie_api evidence export DEVICE -o FILE`.
+`python -m vigie_api evidence export DEVICE -o FILE`,
+`python -m vigie_api ui-users --file PATH add|set-password|new-code|remove|list`.
 
 Serving refuses to start without TLS unless --insecure-dev (same rule as vigie_ingest).
 """
@@ -22,6 +23,7 @@ from vigie_api import (
     pilot_digest_cli,
     pilot_report_cli,
     tokens,
+    ui_users_cli,
 )
 from vigie_api.app import VERSION, create_app
 from vigie_api.config import Settings
@@ -84,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
             return pilot_digest_cli.main(args_list[1:])
         if args_list[:1] == ["pilot-report"]:
             return pilot_report_cli.main(args_list[1:])
+        if args_list[:1] == ["ui-users"]:
+            return ui_users_cli.main(args_list[1:])
         return _serve_main(args_list)
     finally:
         os.umask(previous)
