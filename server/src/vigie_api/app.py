@@ -23,6 +23,7 @@ from vigie_api import (
     monitoring,
     probes,
     tokens,
+    ui_access,
     writes,
 )
 from vigie_api.bodylimit import BodyLimitMiddleware
@@ -164,6 +165,14 @@ def create_app(settings: Settings, clock: Callable[[], float] = time.time) -> Fa
         that does present a plausible token costs a single indexed lookup, so that a valid token
         keeps working from a shared (NAT / dual-stack) address.
         """
+        if app.state.ui_login is not None and "authorization" not in request.headers:
+            if (found := ui_access.authorize(request, app.state.ui_login)) is None:
+                raise _unauthorized()  # counts against no limiter and opens no database
+            principal, request.state.session = found
+            if not ui_access.is_sign_out(request) and not token_limit.allow(principal.token_id):
+                raise _rate_limited(settings.rate_limit_window_s)
+            request.state.authenticated = True
+            return principal
         source = request.client.host if request.client else "unknown"
         wait = failure_limit.retry_after(source)
         presented = _bearer(authorization)
