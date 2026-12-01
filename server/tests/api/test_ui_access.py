@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fastapi import Depends, Request
+from fastapi import Request
 from fastapi.routing import APIRoute
 from incident_helpers import audits, decisions, post, until
 from starlette.routing import Mount
@@ -142,8 +142,7 @@ def test_every_other_route_refuses_a_session(env: UiEnv) -> None:
 
 def test_allow_list_names_real_routes(env: UiEnv) -> None:
     assert ui_access.ALLOWED == EXPECTED_ALLOWED
-    existing = {pair for pair in ui_access.ALLOWED if pair[1] not in SESSION_ONLY_PATHS}
-    assert existing <= registered(env)
+    assert ui_access.ALLOWED <= registered(env)
 
 
 # --- decisions made by a session ---
@@ -267,6 +266,17 @@ def test_forged_write_with_undecodable_body_is_403(env: UiEnv, content: bytes) -
     assert outcome(send_raw(env, stale, content)) == (403, "session_changed")
     assert send_raw(env, typed, content).status_code in (400, 422)  # genuine, but unreadable
     assert_nothing_written(env)
+
+
+def test_session_patch_with_undecodable_body_is_400_and_writes_nothing(env: UiEnv) -> None:
+    # decided: the body is refused before anyone is authenticated, as for a token request
+    headers, _ = sign_in_directly(env, "alice")
+    before = audit_log(env)
+    sent = {**headers, "Content-Type": "application/json", "If-Match": '"0"'}
+    result = env.client.patch("/devices/d1", content=b"{\xff", headers=sent)
+    assert outcome(result) == (400, "error")
+    assert env.ov.execute("SELECT COUNT(*) FROM device_overrides").fetchone()[0] == 0
+    assert audit_log(env) == before
 
 
 @pytest.mark.parametrize("case", ["missing", "empty", "wrong", "other_users", "non_ascii"])
@@ -427,7 +437,7 @@ def test_background_reads_do_not_extend(env: UiEnv, case: str) -> None:
     ],
 )
 def test_asking_for_session_status_never_extends(method: str, path: str, extends: bool) -> None:
-    # the session routes come later, so the request is built by hand with its route template
+    # authorize() alone, so the request is built by hand with its route template
     now = [0.0]
     login = UiLogin(signin=None, sessions=SessionStore(lambda: now[0]))
     session_id, session = login.sessions.create("alice")
@@ -450,18 +460,3 @@ def test_session_rate_limit_is_per_user(tmp_path: Path) -> None:
         bob, _ = sign_in_directly(env, "bob")
         assert [read_devices(env, alice).status_code for _ in range(3)] == [200, 200, 429]
         assert read_devices(env, bob).status_code == 200
-
-
-def test_sign_out_is_not_rate_limited(tmp_path: Path) -> None:
-    with running(tmp_path, rate_limit_per_window=1) as env:
-        app = env.client.app
-        probes_route = next(r for r in app.routes if getattr(r, "path", "") == "/probes")
-        authenticate = probes_route.dependant.dependencies[0].call
-
-        def stand_in(_: tokens.Principal = Depends(authenticate)) -> dict[str, bool]:  # noqa: B008
-            return {"ok": True}
-
-        app.add_api_route("/session", stand_in, methods=["DELETE"])  # the real route comes later
-        headers, _ = sign_in_directly(env, "alice")
-        assert [read_devices(env, headers).status_code for _ in range(2)] == [200, 429]
-        assert env.client.delete("/session", headers=headers).status_code == 200

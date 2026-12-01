@@ -24,6 +24,7 @@ from vigie_api import (
     probes,
     tokens,
     ui_access,
+    ui_routes,
     writes,
 )
 from vigie_api.bodylimit import BodyLimitMiddleware
@@ -828,4 +829,5 @@ def create_app(settings: Settings, clock: Callable[[], float] = time.time) -> Fa
 
     evidence_routes.install(app, settings, clock, (get_inv, get_ov, writer), _errors)
     essential_routes.install(app, clock, (get_inv, get_ov, authenticate, writer), _errors)
+    ui_routes.install(app, app.state.ui_login, authenticate, get_inv)
     return app

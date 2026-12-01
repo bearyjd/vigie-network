@@ -28,12 +28,13 @@ SOURCE = ("192.0.2.10", 50000)
 COOKIE_NAME = "__Host-vigie_session"
 FAST = ScryptParams(16384, 8, 1)
 PASSWORD = "correct horse battery"
+SECRETS = {name: totp.new_secret() for name in ("alice", "bob")}
 
 
 @lru_cache(maxsize=1)
 def _accounts_file() -> bytes:
     return render_accounts(
-        [new_account(name, PASSWORD, totp.new_secret(), FAST) for name in ("alice", "bob")]
+        [new_account(name, PASSWORD, secret, FAST) for name, secret in SECRETS.items()]
     )
 
 
