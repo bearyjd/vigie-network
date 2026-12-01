@@ -552,3 +552,100 @@ def test_a_path_that_cannot_be_examined_is_a_file_error(tmp_path: Path, argv, ca
     assert run(path, *argv, fake=fake) == 2
     assert nothing_happened(fake)
     assert capsys.readouterr().err.startswith(f"vigie-api: cannot read {path}: ")
+
+
+WRITING = [["add", "bob"], ["set-password", "alice"], ["new-code", "alice"], ["remove", "alice"]]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize(
+    ("existing", "argv"), [(True, argv) for argv in WRITING] + [(False, ["add", "bob"])]
+)
+def test_unwritable_directory_is_refused_before_any_prompt(
+    tmp_path: Path, existing, argv, capsys
+) -> None:
+    path = tmp_path / "locked" / "users"
+    path.parent.mkdir()
+    if existing:
+        add(path, "alice")
+    before = path.read_bytes() if existing else None
+    names, fake = os.listdir(path.parent), Fake([PW, PW])
+    capsys.readouterr()
+    path.parent.chmod(0o500)
+    try:
+        assert run(path, *argv, fake=fake) == 2
+        assert nothing_happened(fake) and os.listdir(path.parent) == names
+        assert (path.read_bytes() if existing else None) == before
+    finally:
+        path.parent.chmod(0o700)
+    err = capsys.readouterr().err
+    assert err == f"vigie-api: cannot write {path}: its directory is not writable\n"
+
+
+@pytest.mark.parametrize("argv", WRITING)
+def test_writing_needs_write_and_search_on_the_directory(tmp_path: Path, argv, monkeypatch) -> None:
+    path = tmp_path / "users"
+    add(path, "alice")
+    asked: list[tuple] = []
+
+    def refuse(target, mode) -> bool:
+        asked.append((target, mode))
+        return False
+
+    monkeypatch.setattr(ui_users_cli.os, "access", refuse)
+    fake = Fake([PW, PW])
+    assert run(path, *argv, fake=fake) == 2
+    assert nothing_happened(fake) and asked == [(tmp_path, os.W_OK | os.X_OK)]
+
+
+def test_list_needs_no_writable_directory(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "users"
+    add(path, "alice")
+    monkeypatch.setattr(ui_users_cli.os, "access", lambda *_a: False)
+    fake = Fake(tty=False)
+    assert run(path, "list", fake=fake) == 0 and fake.out == ["alice"]
+
+
+DELETE_NEW = "; delete the new authenticator entry"
+KEEP_OLD = "; keep using the old authenticator entry"
+KEEP_BOTH = "; keep both authenticator entries until a sign-in shows which one works"
+INTERRUPTED = "interrupted while writing; the change may or may not be in place, check {path}"
+CONFLICT = (ui_accounts.ConflictError("it changed; nothing written"), 1)
+WRITE_ERROR = (ui_accounts.AccountsError("cannot write it: disk full"), 2)
+
+
+@pytest.mark.parametrize(
+    ("argv", "failed", "interrupted"),
+    [
+        (["add", "carol"], DELETE_NEW, KEEP_BOTH),
+        (["new-code", "bob"], KEEP_OLD, KEEP_BOTH),
+        (["set-password", "bob"], "", ""),
+        (["remove", "bob"], "", ""),
+    ],
+)
+@pytest.mark.parametrize("failure", ["conflict", "write error", "interrupt"])
+def test_a_failed_write_says_which_entry_to_keep(
+    tmp_path: Path, argv, failed, interrupted, failure, monkeypatch, capsys
+) -> None:
+    path = tmp_path / "users"
+    add(path, "alice")
+    add(path, "bob")
+    capsys.readouterr()
+    error, code = {
+        "conflict": CONFLICT,
+        "write error": WRITE_ERROR,
+        "interrupt": (KeyboardInterrupt(), 1),
+    }[failure]
+
+    def fail(*_a, **_k):
+        raise error
+
+    monkeypatch.setattr(ui_users_cli, "write_accounts", fail)
+    assert run(path, *argv, fake=Fake([PW2, PW2])) == code
+    if failure == "interrupt":
+        reason = INTERRUPTED.format(path=path) + interrupted
+    else:
+        reason = str(error) + failed
+    err = capsys.readouterr().err
+    assert err == f"vigie-api: {reason}\n"
+    assert ("authenticator" in err) is (argv[0] in ("add", "new-code"))

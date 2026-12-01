@@ -42,6 +42,12 @@ CODE_TRIES = 3
 _REFUSED, _UNUSABLE = 1, 2
 _NEEDS_TERMINAL = ("add", "set-password", "new-code")
 _SHOWS_NEW_CODE = ("add", "new-code")
+# what to do with the authenticator app when the new code did not reach the file
+_NOT_SAVED_ADVICE = {
+    "add": "; delete the new authenticator entry",
+    "new-code": "; keep using the old authenticator entry",
+}
+_UNSURE_ADVICE = "; keep both authenticator entries until a sign-in shows which one works"
 _DESCRIPTION = (
     "Manage the web UI sign-in accounts. This command prints secrets: run it with "
     "container logging off (--log-driver=none)."
@@ -215,16 +221,20 @@ def _updated(
 
 
 def _save(path: Path, accounts: Accounts, expected: bytes | None, command: str) -> None:
+    shows_code = command in _SHOWS_NEW_CODE
     try:
         write_accounts(path, accounts, expected=expected)
     except UnsyncedError as exc:
-        keep = "; keep the new authenticator entry" if command in _SHOWS_NEW_CODE else ""
+        keep = "; keep the new authenticator entry" if shows_code else ""
         raise _Stop(f"{exc}; the change is in place{keep}") from None
-    except ConflictError as exc:
-        raise _Stop(str(exc)) from None
+    except AccountsError as exc:  # nothing was replaced
+        code = _REFUSED if isinstance(exc, ConflictError) else _UNUSABLE
+        raise _Stop(f"{exc}{_NOT_SAVED_ADVICE.get(command, '')}", code) from None
     except KeyboardInterrupt:
+        advice = _UNSURE_ADVICE if shows_code else ""
         raise _Stop(
-            f"interrupted while writing; the change may or may not be in place, check {path}"
+            "interrupted while writing; the change may or may not be in place, "
+            f"check {path}{advice}"
         ) from None
 
 
@@ -240,6 +250,8 @@ def _run(args: argparse.Namespace, term: Terminal, params: ScryptParams) -> None
         for account in accounts:
             term.say(account.username)
         return
+    if not os.access(path.parent, os.W_OK | os.X_OK):  # found now, before a code is shown
+        raise AccountsError(f"cannot write {path}: its directory is not writable")
     _save(path, _updated(command, accounts, name, term, params), expected, command)
 
 
