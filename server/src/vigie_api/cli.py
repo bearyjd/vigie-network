@@ -28,6 +28,7 @@ from vigie_api import (
 from vigie_api.app import VERSION, create_app
 from vigie_api.config import Settings
 from vigie_api.schema import open_overrides
+from vigie_api.ui_accounts import AccountsError
 from vigie_ingest.db import iso_utc
 
 DEFAULT_LIMIT_CONCURRENCY = 64
@@ -103,14 +104,21 @@ def _serve_main(argv: list[str]) -> int:
             return _refuse(f"TLS file(s) not found: {missing}")
     elif not args.insecure_dev:
         return _refuse("TLS is required: pass --tls-cert/--tls-key (or --insecure-dev for dev)")
+    settings = Settings.from_env()
+    try:
+        app = create_app(settings)
+    except AccountsError as exc:
+        return _refuse(f"sign-in accounts file: {exc}")
     uvicorn.run(
-        create_app(Settings.from_env()),
+        app,
         host=args.host,
         port=args.port,
         limit_concurrency=args.limit_concurrency,
         timeout_keep_alive=args.timeout_keep_alive,
         ssl_certfile=args.tls_cert,
         ssl_keyfile=args.tls_key,
+        # with sign-in on, no X-Forwarded-For may change the source that failures count against
+        proxy_headers=settings.ui_login_file is None,
     )
     return 0
 

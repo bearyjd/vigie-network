@@ -58,6 +58,7 @@ from vigie_api.models import (
 )
 from vigie_api.ratelimit import FailureLimiter
 from vigie_api.schema import open_inventory_ro, open_overrides
+from vigie_api.ui_login import load_login
 from vigie_api.ui_static import mount_ui
 from vigie_ingest.db import iso_utc
 from vigie_ingest.keeper import Keeper
@@ -118,6 +119,8 @@ def create_app(settings: Settings, clock: Callable[[], float] = time.time) -> Fa
         openapi_url=None,
     )
     app.state.settings = settings
+    login_file = settings.ui_login_file  # a bad file stops startup before anything is written
+    app.state.ui_login = None if login_file is None else load_login(login_file, clock)
     token_limit = RateLimiter(settings.rate_limit_per_window, settings.rate_limit_window_s, clock)
     failure_limit = FailureLimiter(
         settings.rate_limit_per_window, settings.rate_limit_window_s, clock
