@@ -189,3 +189,37 @@ def test_published_constants() -> None:
 def test_no_accounts_is_an_error() -> None:
     with pytest.raises(ValueError):
         CredentialChecker([])
+
+
+@pytest.mark.parametrize(("length", "normalised"), [(1025, 1), (1026, 0), (100_000, 0)])
+def test_an_overlong_new_password_is_refused_before_normalising(
+    monkeypatch, length: int, normalised: int
+) -> None:
+    calls: list[int] = []
+    real = unicodedata.normalize
+
+    def normalize(form: str, text: str) -> str:
+        calls.append(len(text))
+        return real(form, text)
+
+    monkeypatch.setattr(ui_credentials.unicodedata, "normalize", normalize)
+    assert password_problem("x" * length) == "password must be at most 256 characters"
+    assert len(calls) == normalised
+
+
+@pytest.mark.parametrize(
+    ("second", "reason"),
+    [
+        (("zz-first", FAST), "account usernames must be unique"),
+        (
+            ("zz-other", ScryptParams(16384, 8, 2)),
+            "accounts must share one set of scrypt parameters",
+        ),
+    ],
+)
+def test_accounts_that_cannot_be_checked_alike_are_refused(second, reason: str) -> None:
+    first = Account("zz-first", FAST, bytes(16), bytes(32), SECRET)
+    name, params = second
+    with pytest.raises(ValueError) as caught:
+        CredentialChecker([first, Account(name, params, bytes(16), bytes(32), SECRET)])
+    assert str(caught.value) == reason

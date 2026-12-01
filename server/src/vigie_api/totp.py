@@ -13,6 +13,7 @@ DIGITS = 6
 SECRET_BYTES = 20
 WINDOW_STEPS = 1
 ISSUER = "Vigie"
+_MAX_CODE_CHARS = 64  # as presented, spaces included
 _CODE_RE = re.compile(rf"[0-9]{{{DIGITS}}}")
 _SECRET_RE = re.compile(r"[A-Z2-7]{32}")  # SECRET_BYTES in base32, no padding
 _NO_CODE = "-" * DIGITS  # compared in place of a malformed code; never equals a real one
@@ -31,7 +32,12 @@ def time_step(now: float) -> int:
 
 
 def normalize_code(text: str) -> str | None:
-    """The code without its spaces, or None unless exactly DIGITS ASCII digits remain."""
+    """The code without its spaces, or None unless exactly DIGITS ASCII digits remain.
+
+    Text longer than _MAX_CODE_CHARS is None without being searched for spaces.
+    """
+    if len(text) > _MAX_CODE_CHARS:
+        return None
     code = text.replace(" ", "")
     return code if _CODE_RE.fullmatch(code) else None
 

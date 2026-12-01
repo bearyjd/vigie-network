@@ -32,13 +32,16 @@ def _nfc(password: str) -> str:
 
 def password_problem(password: str) -> str | None:
     """Why this password cannot be set, or None. The reason never quotes the password."""
+    too_long = f"password must be at most {MAX_PASSWORD_CHARS} characters"
+    if len(password) > _MAX_INPUT_CHARS:  # before the costly work
+        return too_long
     text = _nfc(password)
     if any(unicodedata.category(char) == "Cs" for char in text):
         return "password contains characters that are not valid text"
     if len(text) < MIN_PASSWORD_CHARS:
         return f"password must be at least {MIN_PASSWORD_CHARS} characters"
     if len(text) > MAX_PASSWORD_CHARS:
-        return f"password must be at most {MAX_PASSWORD_CHARS} characters"
+        return too_long
     return None
 
 
@@ -72,6 +75,11 @@ class CredentialChecker:
         if not accounts:
             raise ValueError("at least one account is needed")
         self._accounts = {account.username: account for account in accounts}
+        if len(self._accounts) != len(accounts):
+            raise ValueError("account usernames must be unique")
+        if any(account.params != accounts[0].params for account in accounts):
+            # the decoy can only cost the same as every account if they all cost the same
+            raise ValueError("accounts must share one set of scrypt parameters")
         # stands in for an unknown username, so that it costs the same work
         self._decoy = Account(
             username="",

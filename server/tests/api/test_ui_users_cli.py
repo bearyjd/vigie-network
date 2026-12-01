@@ -5,8 +5,10 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -212,14 +214,19 @@ def test_three_wrong_codes_write_nothing(tmp_path: Path, capsys) -> None:
     err = capsys.readouterr().err
     shown = re.findall(r"secret=([A-Z2-7]{32})", "\n".join(fake.out))[-1]
     assert "nothing written" in err and shown not in err
+    assert err.endswith(f"nothing written{DELETE_NEW}\n")
 
 
-def test_wrong_codes_leave_the_old_secret(tmp_path: Path) -> None:
+def test_wrong_codes_leave_the_old_secret(tmp_path: Path, capsys) -> None:
     path = tmp_path / "users"
     add(path, "alice")
     before = path.read_bytes()
+    capsys.readouterr()
     assert run(path, "new-code", "alice", fake=Fake(codes=["wrong"] * 3)) == 1
     assert path.read_bytes() == before
+    assert capsys.readouterr().err == (
+        f"vigie-api: no matching code in 3 tries; nothing written{KEEP_OLD}\n"
+    )
 
 
 def test_third_code_may_be_the_right_one(tmp_path: Path) -> None:
@@ -337,7 +344,7 @@ def test_failed_write_is_a_file_error(tmp_path: Path, monkeypatch, capsys) -> No
 
     monkeypatch.setattr(ui_accounts.os, "replace", full)
     assert run(path, "add", "bob", fake=Fake([PW, PW])) == 2
-    assert path.read_bytes() == before
+    assert path.read_bytes() == before and os.listdir(tmp_path) == ["users"]
     assert f"cannot write {path}" in capsys.readouterr().err
 
 
@@ -346,7 +353,7 @@ def test_concurrent_change_is_not_overwritten(tmp_path: Path, capsys) -> None:
     add(path, "alice")
     fake = Fake([PW, PW], during_code=lambda: add(path, "carol"))
     assert run(path, "add", "bob", fake=fake) == 1
-    assert list(lines(path)) == ["alice", "carol"]
+    assert list(lines(path)) == ["alice", "carol"] and os.listdir(tmp_path) == ["users"]
     assert "changed" in capsys.readouterr().err
 
 
@@ -354,7 +361,7 @@ def test_a_file_created_meanwhile_is_not_overwritten(tmp_path: Path) -> None:
     path = tmp_path / "users"
     fake = Fake([PW, PW], during_code=lambda: add(path, "carol"))
     assert run(path, "add", "bob", fake=fake) == 1
-    assert list(lines(path)) == ["carol"]
+    assert list(lines(path)) == ["carol"] and os.listdir(tmp_path) == ["users"]
 
 
 @pytest.mark.parametrize(
@@ -558,11 +565,12 @@ WRITING = [["add", "bob"], ["set-password", "alice"], ["new-code", "alice"], ["r
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize("mode", [0o500, 0o300])  # not writable; not readable
 @pytest.mark.parametrize(
     ("existing", "argv"), [(True, argv) for argv in WRITING] + [(False, ["add", "bob"])]
 )
 def test_unwritable_directory_is_refused_before_any_prompt(
-    tmp_path: Path, existing, argv, capsys
+    tmp_path: Path, existing, argv, mode: int, capsys
 ) -> None:
     path = tmp_path / "locked" / "users"
     path.parent.mkdir()
@@ -571,19 +579,20 @@ def test_unwritable_directory_is_refused_before_any_prompt(
     before = path.read_bytes() if existing else None
     names, fake = os.listdir(path.parent), Fake([PW, PW])
     capsys.readouterr()
-    path.parent.chmod(0o500)
+    path.parent.chmod(mode)
     try:
         assert run(path, *argv, fake=fake) == 2
-        assert nothing_happened(fake) and os.listdir(path.parent) == names
-        assert (path.read_bytes() if existing else None) == before
+        assert nothing_happened(fake)
     finally:
         path.parent.chmod(0o700)
+    assert os.listdir(path.parent) == names
+    assert (path.read_bytes() if existing else None) == before
     err = capsys.readouterr().err
     assert err == f"vigie-api: cannot write {path}: its directory is not writable\n"
 
 
 @pytest.mark.parametrize("argv", WRITING)
-def test_writing_needs_write_and_search_on_the_directory(tmp_path: Path, argv, monkeypatch) -> None:
+def test_writing_needs_full_access_to_the_directory(tmp_path: Path, argv, monkeypatch) -> None:
     path = tmp_path / "users"
     add(path, "alice")
     asked: list[tuple] = []
@@ -595,7 +604,7 @@ def test_writing_needs_write_and_search_on_the_directory(tmp_path: Path, argv, m
     monkeypatch.setattr(ui_users_cli.os, "access", refuse)
     fake = Fake([PW, PW])
     assert run(path, *argv, fake=fake) == 2
-    assert nothing_happened(fake) and asked == [(tmp_path, os.W_OK | os.X_OK)]
+    assert nothing_happened(fake) and asked == [(tmp_path, os.R_OK | os.W_OK | os.X_OK)]
 
 
 def test_list_needs_no_writable_directory(tmp_path: Path, monkeypatch) -> None:
@@ -609,6 +618,7 @@ def test_list_needs_no_writable_directory(tmp_path: Path, monkeypatch) -> None:
 DELETE_NEW = "; delete the new authenticator entry"
 KEEP_OLD = "; keep using the old authenticator entry"
 KEEP_BOTH = "; keep both authenticator entries until a sign-in shows which one works"
+KEEP_NEW = "; keep the new authenticator entry until `list` shows whether the account was added"
 INTERRUPTED = "interrupted while writing; the change may or may not be in place, check {path}"
 CONFLICT = (ui_accounts.ConflictError("it changed; nothing written"), 1)
 WRITE_ERROR = (ui_accounts.AccountsError("cannot write it: disk full"), 2)
@@ -617,7 +627,7 @@ WRITE_ERROR = (ui_accounts.AccountsError("cannot write it: disk full"), 2)
 @pytest.mark.parametrize(
     ("argv", "failed", "interrupted"),
     [
-        (["add", "carol"], DELETE_NEW, KEEP_BOTH),
+        (["add", "carol"], DELETE_NEW, KEEP_NEW),
         (["new-code", "bob"], KEEP_OLD, KEEP_BOTH),
         (["set-password", "bob"], "", ""),
         (["remove", "bob"], "", ""),
@@ -649,3 +659,70 @@ def test_a_failed_write_says_which_entry_to_keep(
     err = capsys.readouterr().err
     assert err == f"vigie-api: {reason}\n"
     assert ("authenticator" in err) is (argv[0] in ("add", "new-code"))
+
+
+@pytest.mark.parametrize("argv", WRITING)
+def test_a_saved_change_says_to_restart_the_api(tmp_path: Path, argv) -> None:
+    path = tmp_path / "users"
+    add(path, "alice")
+    if argv[0] == "remove":
+        add(path, "bob")
+    fake = Fake([PW2, PW2])
+    assert run(path, *argv, fake=fake) == 0
+    assert fake.out[-1] == f"saved {path}; restart the API to apply"
+    assert sum(line.startswith("saved ") for line in fake.out) == 1
+
+
+@pytest.mark.parametrize("error", [CONFLICT[0], WRITE_ERROR[0], KeyboardInterrupt()])
+def test_a_failed_write_does_not_say_saved(tmp_path: Path, error, monkeypatch) -> None:
+    def fail(*_a, **_k):
+        raise error
+
+    monkeypatch.setattr(ui_users_cli, "write_accounts", fail)
+    fake = Fake([PW, PW])
+    assert run(tmp_path / "users", "add", "alice", fake=fake) != 0
+    assert not any(line.startswith("saved ") for line in fake.out)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        KeyboardInterrupt(),
+        OSError(5, "Input/output error"),
+        UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed"),
+    ],
+    ids=["interrupt", "terminal error", "unprintable path"],
+)
+def test_trouble_saying_saved_still_reports_success(tmp_path: Path, error, capsys) -> None:
+    path, tried = tmp_path / "users", []
+    add(path, "alice")
+    add(path, "bob")
+    capsys.readouterr()
+
+    def say(text: str) -> None:
+        tried.append(text)
+        raise error
+
+    terminal = replace(Fake().terminal(), say=say)
+    assert ui_users_cli.main(["--file", str(path), "remove", "bob"], terminal, FAST) == 0
+    assert list(lines(path)) == ["alice"]
+    assert len(tried) == 1 and tried[0].startswith("saved ")
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_real_stdout_that_cannot_be_written_still_reports_success(tmp_path: Path) -> None:
+    path = tmp_path / "users"
+    add(path, "alice")
+    add(path, "bob")
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONUNBUFFERED"}
+    argv = [sys.executable, "-m", "vigie_api", "ui-users", "--file", str(path), "remove", "bob"]
+    reader, writer = os.pipe()
+    os.close(reader)  # a buffered print only finds this out when it is flushed
+    try:
+        done = subprocess.run(  # noqa: S603 - our own interpreter and arguments
+            argv, stdout=writer, stderr=subprocess.PIPE, env=env, timeout=15, check=False
+        )
+    finally:
+        os.close(writer)
+    assert (done.returncode, done.stderr) == (0, b"")
+    assert list(lines(path)) == ["alice"]

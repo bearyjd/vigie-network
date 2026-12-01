@@ -188,8 +188,11 @@ def _current_bytes(dir_fd: int, path: Path) -> bytes | None:
     return _read_regular(path.name, path, os.O_NOFOLLOW, dir_fd)
 
 
-def _replace_file(dir_fd: int, path: Path, data: bytes) -> None:
-    """Put `data` at `path` through a synced temporary file in the same directory."""
+def _replace_file(dir_fd: int, path: Path, data: bytes, expected: bytes | None) -> None:
+    """Put `data` at `path` through a synced temporary file in the same directory.
+
+    `path` is compared with `expected` after the sync, just before the replace.
+    """
     temp = f".{path.name}.tmp-{secrets.token_hex(8)}"
     fd = os.open(temp, _TEMP_FLAGS, 0o600, dir_fd=dir_fd)
     try:
@@ -198,6 +201,9 @@ def _replace_file(dir_fd: int, path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        # last, so a writer that skips the lock has the least time to slip in
+        if _current_bytes(dir_fd, path) != expected:
+            raise ConflictError(f"{path} changed since it was read; nothing written")
         os.replace(temp, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:  # an interrupt must not leave the secrets in a stray file
         with contextlib.suppress(OSError):
@@ -218,9 +224,7 @@ def write_accounts(path: Path, accounts: Sequence[Account], *, expected: bytes |
         dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             fcntl.flock(dir_fd, fcntl.LOCK_EX)  # released by the close
-            if _current_bytes(dir_fd, path) != expected:
-                raise ConflictError(f"{path} changed since it was read; nothing written")
-            _replace_file(dir_fd, path, data)
+            _replace_file(dir_fd, path, data, expected)
             replaced = True
             os.fsync(dir_fd)
         finally:

@@ -11,6 +11,7 @@ terminal or unusable file.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import os
 import stat
@@ -47,7 +48,11 @@ _NOT_SAVED_ADVICE = {
     "add": "; delete the new authenticator entry",
     "new-code": "; keep using the old authenticator entry",
 }
-_UNSURE_ADVICE = "; keep both authenticator entries until a sign-in shows which one works"
+# the same when an interrupt leaves it unknown whether the new code reached the file
+_UNSURE_ADVICE = {
+    "add": "; keep the new authenticator entry until `list` shows whether the account was added",
+    "new-code": "; keep both authenticator entries until a sign-in shows which one works",
+}
 _DESCRIPTION = (
     "Manage the web UI sign-in accounts. This command prints secrets: run it with "
     "container logging off (--log-driver=none)."
@@ -94,12 +99,21 @@ def _ask_secret(prompt: str) -> str:
         return getpass.getpass(prompt)
 
 
+def _say(text: str) -> None:
+    try:
+        print(text, flush=True)  # a failure must come up here, not when the interpreter exits
+    except OSError:
+        # the line stays buffered: give the exit flush somewhere to put it (else status 120)
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        raise
+
+
 def real_terminal() -> Terminal:
     return Terminal(
         interactive=lambda: sys.stdin.isatty() and sys.stdout.isatty(),
         ask_secret=_ask_secret,
         ask=input,
-        say=print,
+        say=_say,
         clock=time.time,
     )
 
@@ -164,7 +178,7 @@ def _new_password(term: Terminal) -> str:
     return first
 
 
-def _confirmed_secret(term: Terminal, name: str) -> bytes:
+def _confirmed_secret(term: Terminal, name: str, command: str) -> bytes:
     """A new code secret, shown once and proven to be in an authenticator app."""
     secret = totp.new_secret()
     term.say("Add this account to an authenticator app. It is shown only once.")
@@ -175,7 +189,8 @@ def _confirmed_secret(term: Terminal, name: str) -> bytes:
         if totp.match_step(secret, code, term.clock()) is not None:
             return secret
         term.say("That code does not match.")
-    raise _Stop(f"no matching code in {CODE_TRIES} tries; nothing written")
+    advice = _NOT_SAVED_ADVICE[command]
+    raise _Stop(f"no matching code in {CODE_TRIES} tries; nothing written{advice}")
 
 
 def _add(accounts: Accounts, name: str, term: Terminal, params: ScryptParams) -> Accounts:
@@ -186,7 +201,7 @@ def _add(accounts: Accounts, name: str, term: Terminal, params: ScryptParams) ->
     if accounts:
         params = accounts[0].params  # one file, one set of parameters
     password = _new_password(term)
-    secret = _confirmed_secret(term, name)
+    secret = _confirmed_secret(term, name, "add")
     return (*accounts, new_account(name, password, secret, params))
 
 
@@ -198,7 +213,8 @@ def _set_password(accounts: Accounts, name: str, term: Terminal) -> Accounts:
 
 def _new_code(accounts: Accounts, name: str, term: Terminal) -> Accounts:
     old = _find(accounts, name)
-    return _changed(accounts, replace(old, totp_secret=_confirmed_secret(term, name)))
+    secret = _confirmed_secret(term, name, "new-code")
+    return _changed(accounts, replace(old, totp_secret=secret))
 
 
 def _remove(accounts: Accounts, name: str) -> Accounts:
@@ -231,10 +247,9 @@ def _save(path: Path, accounts: Accounts, expected: bytes | None, command: str) 
         code = _REFUSED if isinstance(exc, ConflictError) else _UNUSABLE
         raise _Stop(f"{exc}{_NOT_SAVED_ADVICE.get(command, '')}", code) from None
     except KeyboardInterrupt:
-        advice = _UNSURE_ADVICE if shows_code else ""
         raise _Stop(
             "interrupted while writing; the change may or may not be in place, "
-            f"check {path}{advice}"
+            f"check {path}{_UNSURE_ADVICE.get(command, '')}"
         ) from None
 
 
@@ -250,9 +265,13 @@ def _run(args: argparse.Namespace, term: Terminal, params: ScryptParams) -> None
         for account in accounts:
             term.say(account.username)
         return
-    if not os.access(path.parent, os.W_OK | os.X_OK):  # found now, before a code is shown
+    # found now, before a code is shown; the write also opens the directory for reading
+    if not os.access(path.parent, os.R_OK | os.W_OK | os.X_OK):
         raise AccountsError(f"cannot write {path}: its directory is not writable")
     _save(path, _updated(command, accounts, name, term, params), expected, command)
+    # the change is saved: trouble saying so must not be reported as a failure
+    with contextlib.suppress(KeyboardInterrupt, OSError, UnicodeError):
+        term.say(f"saved {path}; restart the API to apply")
 
 
 def _fail(reason: str, code: int) -> int:

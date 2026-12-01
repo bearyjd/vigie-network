@@ -486,3 +486,37 @@ def test_a_temp_file_that_fails_to_close_is_not_installed(tmp_path: Path, monkey
         ui_accounts.write_accounts(path, [_one()], expected=doc(line("bob")))
     assert type(caught.value) is ui_accounts.AccountsError
     assert path.read_bytes() == doc(line("bob")) and os.listdir(tmp_path) == ["users"]
+
+
+@pytest.mark.parametrize(
+    ("existing", "change"),
+    [(False, "write"), (True, "write"), (False, "link"), (True, "link")],
+)
+def test_a_change_made_while_the_temp_file_is_synced_is_not_overwritten(
+    tmp_path: Path, monkeypatch, existing: bool, change: str
+) -> None:
+    path, theirs = tmp_path / "users", doc(line("carol"))
+    expected = doc(line("bob")) if existing else None
+    if expected:
+        path.write_bytes(expected)
+    real, pending = os.fsync, [change]
+
+    def fsync(fd: int) -> None:
+        if pending and stat.S_ISREG(os.fstat(fd).st_mode):
+            if pending.pop() == "write":  # a writer that does not take the lock
+                path.write_bytes(theirs)
+            else:
+                path.unlink(missing_ok=True)
+                path.symlink_to("nowhere")
+        real(fd)
+
+    monkeypatch.setattr(ui_accounts.os, "fsync", fsync)
+    error = ui_accounts.ConflictError if change == "write" else ui_accounts.AccountsError
+    reason = "changed since it was read" if change == "write" else "symbolic link"
+    with pytest.raises(error, match=reason):
+        ui_accounts.write_accounts(path, [_one()], expected=expected)
+    assert not pending and os.listdir(tmp_path) == ["users"]
+    if change == "write":
+        assert path.read_bytes() == theirs
+    else:
+        assert os.readlink(path) == "nowhere"

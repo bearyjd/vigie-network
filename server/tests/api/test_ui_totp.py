@@ -65,3 +65,47 @@ def test_secret_and_uri() -> None:
 def test_decode_secret_refuses_anything_but_the_canonical_form(bad: str) -> None:
     with pytest.raises(ValueError):
         totp.decode_secret(bad)
+
+
+def test_the_highest_step_wins_when_several_match(monkeypatch) -> None:
+    monkeypatch.setattr(totp, "hotp", lambda *_a, **_k: "000000")
+    assert totp.match_step(RFC_SECRET, "000000", NOW) == totp.time_step(NOW) + 1
+
+
+def _count_hotp(monkeypatch) -> list[int]:
+    steps: list[int] = []
+    real = totp.hotp
+
+    def spy(secret: bytes, counter: int, *args) -> str:
+        steps.append(counter)
+        return real(secret, counter, *args)
+
+    monkeypatch.setattr(totp, "hotp", spy)
+    return steps
+
+
+@pytest.mark.parametrize("kind", ["first step", "wrong", "malformed", "too long"])
+def test_every_code_costs_three_computations(monkeypatch, kind: str) -> None:
+    step = totp.time_step(NOW)
+    window = {totp.hotp(RFC_SECRET, step + offset) for offset in (-1, 0, 1)}
+    code = {
+        "first step": totp.hotp(RFC_SECRET, step - 1),
+        "wrong": next(c for c in ("000000", "111111", "222222", "333333") if c not in window),
+        "malformed": "12345a",
+        "too long": " " * 100_000,
+    }[kind]
+    steps = _count_hotp(monkeypatch)
+    totp.match_step(RFC_SECRET, code, NOW)
+    assert steps == [step - 1, step, step + 1]
+
+
+def test_a_code_longer_than_64_characters_is_refused(monkeypatch) -> None:
+    step = totp.time_step(NOW)
+    code = totp.hotp(RFC_SECRET, step)
+    longest, over = code.ljust(64), code.ljust(65)
+    assert totp.normalize_code(longest) == code
+    assert totp.match_step(RFC_SECRET, longest, NOW) == step
+    assert totp.normalize_code(over) is None
+    steps = _count_hotp(monkeypatch)
+    assert totp.match_step(RFC_SECRET, over, NOW) is None
+    assert len(steps) == 3
