@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from ui_race_helpers import PausingDict
 
 from vigie_api import ui_sessions
 from vigie_api.ui_sessions import Session, SessionStore
 
 START = 1_792_000_000.0
+WAIT_S = 5
 
 
 @pytest.fixture
@@ -55,6 +59,7 @@ def test_store_keeps_no_session_id(store: SessionStore) -> None:
     session_id, _ = store.create("alice")
     assert store.find(session_id) is not None
     assert session_id not in repr(vars(store))
+    assert list(store._entries) == [hashlib.sha256(session_id.encode("ascii")).digest()]
 
 
 def test_the_key_is_in_no_repr(store: SessionStore) -> None:
@@ -141,13 +146,15 @@ def test_sixth_session_drops_the_oldest_of_that_user(store: SessionStore) -> Non
 
 
 def test_expired_sessions_do_not_count_toward_the_limit(store: SessionStore, advance) -> None:
-    old = [store.create("alice")[0] for _ in range(2)]
+    keep, _ = store.create("alice")  # the oldest, so the first to go if the limit were reached
+    newer = [store.create("alice")[0] for _ in range(4)]
     advance(1000)
-    live = [store.create("alice")[0] for _ in range(3)]
-    advance(800)  # the first two are now expired, the other three are not
-    new = [store.create("alice")[0] for _ in range(2)]
-    assert all(store.find(session_id) is None for session_id in old)
-    assert all(store.find(session_id) is not None for session_id in [*live, *new])
+    store.touch(keep)
+    advance(800)  # the four newer ones are now expired, the oldest is not
+    new = [store.create("alice")[0] for _ in range(4)]
+    assert store.find(keep) is not None
+    assert all(store.find(session_id) is None for session_id in newer)
+    assert all(store.find(session_id) is not None for session_id in new)
 
 
 def test_creating_discards_every_expired_session(store: SessionStore, advance) -> None:
@@ -164,6 +171,35 @@ def test_non_ascii_id_matches_nothing(store: SessionStore, session_id: str) -> N
     store.touch(session_id)
     store.end(session_id)
     assert store.find(live) is not None
+
+
+def test_creating_at_once_keeps_the_five_session_limit(store: SessionStore) -> None:
+    ids = [store.create("alice")[0] for _ in range(4)]
+    store._entries = PausingDict(store._entries, pause_on="set")
+    with ThreadPoolExecutor(2) as pool:
+        made = [pool.submit(store.create, "alice") for _ in range(2)]
+        ids += [future.result(WAIT_S)[0] for future in made]
+    assert sum(store.find(session_id) is not None for session_id in ids) == 5
+
+
+def test_a_session_ended_while_being_touched_stays_ended(store: SessionStore) -> None:
+    session_id, _ = store.create("alice")
+    entries = store._entries = PausingDict(store._entries, pause_on="set")
+    with ThreadPoolExecutor(1) as pool:
+        touching = pool.submit(store.touch, session_id)
+        assert entries.reached.wait(WAIT_S)
+        store.end(session_id)
+        touching.result(WAIT_S)
+    assert store.find(session_id) is None
+
+
+def test_an_expired_session_can_be_looked_up_twice_at_once(store: SessionStore, advance) -> None:
+    session_id, _ = store.create("alice")
+    advance(1800)
+    store._entries = PausingDict(store._entries, pause_on="get")
+    with ThreadPoolExecutor(2) as pool:
+        looks = [pool.submit(store.find, session_id) for _ in range(2)]
+        assert [future.result(WAIT_S) for future in looks] == [None, None]
 
 
 def test_published_constants() -> None:

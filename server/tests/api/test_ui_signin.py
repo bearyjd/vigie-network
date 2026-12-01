@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
+from ui_race_helpers import PausingDict
 
 from vigie_api import totp, ui_signin
 from vigie_api.ratelimit import FailureLimiter
@@ -280,17 +282,44 @@ def test_concurrent_burst_cannot_exceed_five_checks(
     assert 1 <= len(stub.calls) <= 5
 
 
+def at_once(service: SignInService, stub: GatedChecker, sources: list[str]) -> list[Future]:
+    """Attempts started together; no check ends before each is in one or has been refused."""
+    stub.gate.clear()
+
+    def run(source: str):
+        try:
+            return try_once(service, source)
+        finally:
+            stub.entered.release()  # counts a refused attempt too
+
+    with ThreadPoolExecutor(len(sources)) as pool:
+        attempts = [pool.submit(run, source) for source in sources]
+        try:
+            for _ in sources:
+                assert stub.entered.acquire(timeout=WAIT_S)
+        finally:
+            stub.gate.set()
+    return attempts
+
+
+def test_two_attempts_at_once_from_one_source_get_one_check(
+    gated: SignInService, stub: GatedChecker
+) -> None:
+    gated._in_flight = PausingDict(gated._in_flight, pause_on="set")
+    attempts = at_once(gated, stub, [SOURCE, SOURCE])
+    assert len(stub.calls) == 1
+    outcomes = [attempt.result() for attempt in attempts]
+    assert sorted(outcomes, key=repr) == [Blocked(1), None]
+
+
 def test_one_code_wins_when_two_sources_present_it_at_once(
     gated: SignInService, stub: GatedChecker
 ) -> None:
     stub.result = SignIn("alice", STEP)
-    held = InFlight(gated, stub)
-    try:
-        held.start(SOURCE)
-        held.start(OTHER)
-    finally:
-        held.finish()
-    assert sorted(held.outcomes, key=repr) == [None, SignIn("alice", STEP)]
+    gated._last_step = PausingDict(gated._last_step, pause_on="get")
+    attempts = at_once(gated, stub, [SOURCE, OTHER])
+    outcomes = [attempt.result() for attempt in attempts]
+    assert sorted(outcomes, key=repr) == [None, SignIn("alice", STEP)]
 
 
 def test_the_check_gets_the_clock_time(now: list[float]) -> None:
