@@ -31,6 +31,7 @@ _SESSION_ROUTES = (
     ("DELETE", "/session"),
     ("POST", "/session/activity"),
 )
+_SESSION_PATHS = frozenset(path for _, path in _SESSION_ROUTES)
 # a browser drops or replaces a __Host- cookie only when these are all given
 _COOKIE_FLAGS: dict[str, Any] = {
     "path": "/",
@@ -42,14 +43,13 @@ LOG = logging.getLogger("vigie_api")
 
 
 class NoStore:
-    """No cache may keep a /session response, refusals made before the route included."""
+    """No cache may keep a session route's response, refusals made before it included."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        path = scope.get("path", "")
-        if scope["type"] != "http" or not (path == "/session" or path.startswith("/session/")):
+        if scope["type"] != "http" or scope.get("path") not in _SESSION_PATHS:
             await self.app(scope, receive, send)
             return
 

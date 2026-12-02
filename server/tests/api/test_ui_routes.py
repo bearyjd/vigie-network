@@ -511,6 +511,13 @@ def test_feature_off_says_signin_off(tmp_path: Path, method: str, path: str) -> 
         assert env.client.get("/devices", headers=env.auth).status_code == 200
 
 
+def test_feature_off_leaves_neighbouring_paths_alone(tmp_path: Path) -> None:
+    with running(tmp_path, login=False) as env:
+        result = env.client.get("/session/unknown")
+        assert outcome(result) == (404, "not_found")
+        assert "cache-control" not in result.headers
+
+
 def test_feature_off_has_no_collectors_route(tmp_path: Path) -> None:
     with running(tmp_path, login=False) as env:
         for sent in (env.auth, {}):
