@@ -483,8 +483,11 @@ exist, and nothing else changes.
 
 With sign-in on, the API runs **without trusting forwarded headers**, so failures are counted
 against the real source address and an `X-Forwarded-For` header cannot move them. It must
-therefore be reached directly over TLS. A TLS-terminating proxy in front makes the request look
-like plain `http`, so the `Origin` check below fails and every session write is refused.
+therefore be reached directly over TLS, or through a proxy that keeps the browser-facing `Host`
+and reaches the API over TLS. The `Origin` check below compares the `Origin` header with the
+scheme and `Host` the API itself sees. A proxy that talks plain `http` to the API, or rewrites
+`Host`, makes every session write fail. Because forwarded headers are never trusted, all browsers
+behind a gateway that hides their addresses share one failure count (see Limits).
 
 ### Routes
 
@@ -492,14 +495,17 @@ Every response uses the usual envelope and carries `Cache-Control: no-store`.
 
 | Route | Request | Success | Errors |
 | --- | --- | --- | --- |
-| `POST /session` | JSON object with exactly `username`, `password`, `code`, all strings; at most 8192 bytes; no repeated key | 200, `{"username": "alice", "session_key": "<key>"}` and the cookie | 401 `signin_failed`; 403 `request_rejected`, or 403 `forbidden` when an `Authorization` header is sent; 413 `payload_too_large`; 422 `invalid_request`; 429 `rate_limited` with `Retry-After`; 500 `internal_error` |
+| `POST /session` | JSON object with exactly `username`, `password`, `code`, all strings; at most 8192 bytes; no repeated key | 200, `{"username": "alice", "session_key": "<key>"}` and the cookie | 401 `signin_failed`; 403 `request_rejected` (also when an `Authorization` header is sent without a valid `Origin` and `X-Vigie-UI` header), or 403 `forbidden` (an `Authorization` header is sent with them); 413 `payload_too_large`; 422 `invalid_request`; 429 `rate_limited` with `Retry-After`; 500 `internal_error` |
 | `GET /session` | the cookie | 200, same body as sign-in; does not extend the session | 401 `unauthorized`; 403 `forbidden` without a session |
 | `DELETE /session` | cookie, headers below | 200, empty envelope; ends the session and clears the cookie | 401, 403 as below |
 | `POST /session/activity` | cookie, headers below | 200, empty envelope; with `X-Vigie-Input: 1` it restarts the idle limit | 401, 403 as below |
 | `GET /collectors` | the cookie | 200, `[{"collector_id": "collector-a"}]`: collectors that have reported and are not revoked, by id, at most 100 | 401, 403 |
 
 `signin_failed` is one answer for a wrong username, password or code, and for a code that was
-already used: a code works once per account. The sign-in body is never logged or quoted in an
+already used. Reuse is tracked per account by time step: once a code for the current step has
+succeeded, a code for an earlier step is refused too, even if it was never used. This history is
+kept in memory, so a restart clears it and a code that was accepted can succeed once more while
+its step is still in the accepted window. The sign-in body is never logged or quoted in an
 error. A successful sign-in ends the session whose cookie the request carried, if any.
 
 ### Cookie
@@ -511,15 +517,17 @@ Browsers accept a `__Host-` cookie only over TLS from the host that set it.
 ### Headers on a session request
 
 A request **without** an `Authorization` header is a session request, and the cookie decides who
-it acts as. A request **with** an `Authorization` header takes the token path exactly as before
-and ignores the cookie. No cookie, or one for a session that ended, answers 401 `unauthorized`.
+it acts as. A cookie alone authenticates only the routes listed under "What a session may use";
+`/healthz`, the public paths and unknown paths behave as they did before. A request **with** an
+`Authorization` header takes the token path exactly as before and ignores the cookie. No cookie,
+or one for a session that ended, answers 401 `unauthorized`.
 
 | Header | Sent on | Meaning |
 | --- | --- | --- |
 | `Origin` | every change (anything but `GET`/`HEAD`), including sign-in | must equal the scheme, host and port the API was reached on |
 | `X-Vigie-UI: 1` | every change | marks the request as the page's own |
 | `X-Vigie-Session` | every change except sign-in | the `session_key` from sign-in; a wrong or missing key is 403 `session_changed` |
-| `X-Vigie-Input: 1` | any request that should count as activity | restarts the idle limit; without it, the request does not extend the session |
+| `X-Vigie-Input: 1` | any request that should count as activity | restarts the idle limit, on reads as well as changes, but only together with the matching `X-Vigie-Session` key; without both, the request does not extend the session. `GET /session` never extends it |
 
 A change that fails the `Origin`, `X-Vigie-UI` or content-type check is 403 `request_rejected`. A
 body must be `application/json`. The page must send a real `Origin`: a request made with
@@ -528,8 +536,8 @@ body must be `application/json`. The page must send a real `Origin`: a request m
 
 ### What a session may use
 
-Only these routes; every other route answers 403 `forbidden` to a session, even for a person who
-could use it with a token.
+Only these routes. Every other protected route answers 403 `forbidden` to a session, even for a
+person who could use it with a token.
 
 - Reads: `GET /coverage`, `/probes`, `/devices`, `/devices/{device_id}`,
   `/devices/{device_id}/activity`, `/incidents`, `/incidents/{incident_id}`, `/events`,
@@ -543,11 +551,15 @@ that show who acted show only `app`.
 ### Limits
 
 - A session ends after 30 minutes without activity and 12 hours after it began, whichever comes
-  first, measured by the longer of the wall and monotonic clocks.
+  first, measured by the longer of the wall clock and the boot clock (on Linux `CLOCK_BOOTTIME`, which
+keeps counting while the host is suspended; elsewhere the monotonic clock).
 - Each account holds at most 5 sessions; a sixth sign-in ends the oldest.
-- 5 failed sign-ins in 300 seconds from one source address block that source with 429 and
-  `Retry-After`. There is no lockout of an account or of everyone.
+- 5 failed sign-ins in 300 seconds from one source block that source with 429 and
+  `Retry-After`. There is no lockout of an account or of everyone. Sources are grouped as the
+  token failure limit groups them (an IPv6 address by its /64), so two addresses in one /64 share a
+  failure count and a check slot.
 - At most 2 password checks run at once, and one per source; others get 429 with `Retry-After: 1`.
-  A source with recent failures may hold only one slot while any other check runs.
+  A source with recent failures also gets 429 with `Retry-After: 1` while a check from another
+  source with recent failures is running.
 - Sessions live in memory, so restarting the API ends every session.
 - Session requests share the per-token request limit under the name `ui.alice`.
