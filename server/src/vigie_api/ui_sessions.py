@@ -1,8 +1,9 @@
 """Web UI sessions, held in memory, so a restart signs everyone out.
 
 Only the SHA-256 of a session id is kept. A session ends IDLE_S after its last touch and
-ABSOLUTE_S after it was made, by whichever of the wall and monotonic clocks says more time
-has passed, so neither a clock set back nor a suspended host makes it last longer.
+ABSOLUTE_S after it was made, by whichever of the wall and boot clocks says more time has
+passed. The boot clock is monotonic and counts suspend, so neither a clock set back nor a
+suspended host makes a session last longer.
 """
 
 from __future__ import annotations
@@ -14,6 +15,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
+# CLOCK_BOOTTIME counts the time a host is suspended; time.monotonic does not (Linux)
+_BOOT_CLOCK: Callable[[], float] = (
+    (lambda: time.clock_gettime(time.CLOCK_BOOTTIME))
+    if hasattr(time, "CLOCK_BOOTTIME")
+    else time.monotonic
+)
 IDLE_S = 1800
 ABSOLUTE_S = 43200
 MAX_PER_USER = 5
@@ -58,7 +65,7 @@ class SessionStore:
     """Thread-safe: every method works under one lock."""
 
     def __init__(
-        self, clock: Callable[[], float], monotonic: Callable[[], float] = time.monotonic
+        self, clock: Callable[[], float], monotonic: Callable[[], float] = _BOOT_CLOCK
     ) -> None:
         self._clock, self._monotonic = clock, monotonic
         self._entries: dict[bytes, _Entry] = {}  # in order of creation

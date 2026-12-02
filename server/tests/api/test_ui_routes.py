@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -236,6 +237,65 @@ def test_disconnect_while_reading_the_body_leaks_nothing(
     assert WRONG_PASSWORD not in answered and WRONG_PASSWORD not in logged(caplog)
 
 
+def raw_sign_in(env: UiEnv, chunks: list[bytes]) -> int:
+    """Send POST /session straight to the app as these body chunks, with no content-length.
+
+    Returns the answer's status.
+    """
+    incoming = [
+        {"type": "http.request", "body": chunk, "more_body": number < len(chunks) - 1}
+        for number, chunk in enumerate(chunks)
+    ]
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return incoming.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    headers = {**PAGE, "Host": "testserver", "Transfer-Encoding": "chunked"}
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/session",
+        "raw_path": b"/session",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "client": SOURCE,
+        "server": ("testserver", 443),
+    }
+    asyncio.run(env.client.app(scope, receive, send))
+    return sent[0]["status"]
+
+
+def test_chunks_are_capped_by_their_total(env: UiEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = no_check(env, monkeypatch)
+    body = json.dumps(credentials(env)).encode()
+    padded = body + b" " * (9000 - len(body))
+    assert 5000 < ui_routes.SIGNIN_BODY_BYTES and 4000 < ui_routes.SIGNIN_BODY_BYTES
+    status = raw_sign_in(env, [padded[:5000], padded[5000:]])
+    assert status == 413
+    assert calls == []
+
+
+def test_the_check_runs_off_the_event_loop_thread(
+    env: UiEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran_on: list[int] = []
+    signin = env.client.app.state.ui_login.signin
+    monkeypatch.setattr(signin, "attempt", lambda *args: ran_on.append(threading.get_ident()))
+    body = json.dumps(credentials(env)).encode()
+    status = raw_sign_in(env, [body])  # asyncio.run: the loop runs on this thread
+    assert status == 401
+    assert len(ran_on) == 1
+    assert ran_on[0] != threading.get_ident()
+
+
 def test_sixth_attempt_is_429_with_retry_after(tmp_path: Path) -> None:
     with running(tmp_path, rate_limit_per_window=5) as env:  # the token limit could be hit
         bad = credentials(env, password=WRONG_PASSWORD)
@@ -459,6 +519,11 @@ def test_every_session_response_is_not_cached(env: UiEnv) -> None:
     assert "cache-control" not in env.client.get("/devices", headers=env.auth).headers
 
 
+def test_a_successful_sign_in_is_not_cached(env: UiEnv) -> None:
+    result = sign_in(env)
+    assert result.headers.get("cache-control") == "no-store"
+
+
 def test_new_routes_stay_out_of_the_api_description(env: UiEnv) -> None:
     paths = env.client.app.openapi()["paths"]
     assert not {"/session", "/session/activity", "/collectors"} & set(paths)
@@ -474,6 +539,15 @@ def test_collectors_lists_reporting_unrevoked(env: UiEnv) -> None:
     headers, _ = sign_in_directly(env, "alice")
     result = env.client.get("/collectors", headers=reading(headers))
     assert result.json()["data"] == [{"collector_id": "c1"}]
+
+
+def test_collectors_answers_are_not_cached(env: UiEnv) -> None:
+    headers, _ = sign_in_directly(env, "alice")
+    ok = env.client.get("/collectors", headers=reading(headers))
+    anonymous = env.client.get("/collectors")
+    token = env.client.get("/collectors", headers=env.auth)
+    assert [r.status_code for r in (ok, anonymous, token)] == [200, 401, 403]
+    assert {r.headers.get("cache-control") for r in (ok, anonymous, token)} == {"no-store"}
 
 
 def test_collector_list_is_ordered_and_bounded(env: UiEnv) -> None:

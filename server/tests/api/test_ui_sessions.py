@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -207,3 +208,11 @@ def test_published_constants() -> None:
     assert ui_sessions.ABSOLUTE_S == 43200
     assert ui_sessions.MAX_PER_USER == 5
     assert [f.name for f in dataclasses.fields(Session)] == ["username", "key"]
+
+
+def test_default_expiry_clock_counts_suspend() -> None:
+    clock = SessionStore(lambda: START)._monotonic
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        assert abs(clock() - time.clock_gettime(time.CLOCK_BOOTTIME)) < 1
+    else:
+        assert clock is time.monotonic

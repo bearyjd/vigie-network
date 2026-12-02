@@ -10,6 +10,7 @@ from __future__ import annotations
 import hmac
 
 from fastapi import Request
+from starlette.datastructures import Headers
 
 from vigie_api import tokens
 from vigie_api.errors import ApiError
@@ -50,12 +51,21 @@ def is_sign_out(request: Request) -> bool:
     return _route(request) == _SIGN_OUT
 
 
+def _has_body(headers: Headers) -> bool:
+    """Whether the request declares a body; a length that is not a number counts as one."""
+    if "transfer-encoding" in headers:
+        return True
+    declared = headers.get("content-length", "0")
+    digits = declared.strip()
+    return not (digits.isascii() and digits.isdigit() and int(digits) == 0)
+
+
 def check_origin(request: Request) -> None:
     """Refuse a change that the page served from this scheme, host and port did not send."""
     headers = request.headers
     host = headers.get("host", "")
     own = f"{request.scope['scheme']}://{host}"
-    has_body = "transfer-encoding" in headers or headers.get("content-length", "0") != "0"
+    has_body = _has_body(headers)
     media_type = headers.get("content-type", "").partition(";")[0].strip()
     if (
         not host

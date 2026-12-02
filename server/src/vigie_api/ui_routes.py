@@ -34,6 +34,7 @@ _SESSION_ROUTES = (
 )
 _SESSION_PATHS = frozenset(path for _, path in _SESSION_ROUTES)
 # with sign-in off, every other spelling stays "not found", as before these routes existed
+_UNCACHED_PATHS = frozenset({*_SESSION_PATHS, "/collectors"})  # with sign-in on, any method
 _BESIDE_PATHS = (*_SESSION_PATHS, *(f"{path}/" for path in _SESSION_PATHS))
 # a browser drops or replaces a __Host- cookie only when these are all given
 _COOKIE_FLAGS: dict[str, Any] = {
@@ -48,7 +49,8 @@ LOG = logging.getLogger("vigie_api")
 class NoStore:
     """No cache may keep a session route's response, refusals made before it included.
 
-    With `exact`, only the four (method, path) pairs that exist are covered.
+    With `exact` (sign-in off), only the four (method, path) pairs that exist are covered.
+    With sign-in on, the session paths and /collectors are covered, whatever the method.
     """
 
     def __init__(self, app: ASGIApp, exact: bool) -> None:
@@ -57,7 +59,9 @@ class NoStore:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path")
         covered = (
-            (scope.get("method"), path) in _SESSION_ROUTES if self.exact else path in _SESSION_PATHS
+            (scope.get("method"), path) in _SESSION_ROUTES
+            if self.exact
+            else path in _UNCACHED_PATHS
         )
         if scope["type"] != "http" or not covered:
             await self.app(scope, receive, send)

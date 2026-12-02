@@ -306,7 +306,9 @@ def origin_request(headers: dict[str, str], method: str = "DELETE") -> Request:
 OWN = {"Host": "testserver", "Origin": ORIGIN, "X-Vigie-UI": "1"}
 
 
-@pytest.mark.parametrize("extra", [{}, {"Content-Length": "0"}])
+@pytest.mark.parametrize(
+    "extra", [{}, {"Content-Length": "0"}, {"Content-Length": "00"}, {"Content-Length": "000"}]
+)
 def test_a_request_without_a_body_needs_no_content_type(extra: dict[str, str]) -> None:
     ui_access.check_origin(origin_request({**OWN, **extra}))
 
@@ -317,6 +319,8 @@ def test_a_request_without_a_body_needs_no_content_type(extra: dict[str, str]) -
         {"Origin": "https://", "X-Vigie-UI": "1"},  # no Host
         {"Host": "", "Origin": "https://", "X-Vigie-UI": "1"},
         {**OWN, "Content-Length": "2"},
+        {**OWN, "Content-Length": "-1"},
+        {**OWN, "Content-Length": "zero"},
         {**OWN, "Transfer-Encoding": "chunked"},
     ],
 )
@@ -393,6 +397,13 @@ def test_token_requests_unchanged_with_feature_on(env: UiEnv) -> None:
     assert [row["principal"] for row in audits(env)] == ["app:test"]
 
 
+def test_bearer_and_cookie_together_write_without_session_headers(env: UiEnv) -> None:
+    headers, _ = sign_in_directly(env, "alice")
+    sent = {**reading(headers), **env.auth}  # no Origin, no X-Vigie-Session
+    assert decide(env, sent).status_code == 200
+    assert [row["principal"] for row in audits(env)] == ["app:test"]
+
+
 def test_feature_off_ignores_the_cookie(tmp_path: Path) -> None:
     with running(tmp_path, login=False, rate_limit_per_window=2) as env:
         sent = cookie("anything")
@@ -460,3 +471,11 @@ def test_session_rate_limit_is_per_user(tmp_path: Path) -> None:
         bob, _ = sign_in_directly(env, "bob")
         assert [read_devices(env, alice).status_code for _ in range(3)] == [200, 200, 429]
         assert read_devices(env, bob).status_code == 200
+
+
+def test_session_rate_limit_counts_all_of_a_users_sessions(tmp_path: Path) -> None:
+    with running(tmp_path, rate_limit_per_window=2) as env:
+        first, _ = sign_in_directly(env, "alice")
+        second, _ = sign_in_directly(env, "alice")
+        assert [read_devices(env, first).status_code for _ in range(2)] == [200, 200]
+        assert read_devices(env, second).status_code == 429
