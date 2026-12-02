@@ -236,17 +236,18 @@ def test_disconnect_while_reading_the_body_leaks_nothing(
     assert WRONG_PASSWORD not in answered and WRONG_PASSWORD not in logged(caplog)
 
 
-def test_sixth_attempt_is_429_with_retry_after(env: UiEnv) -> None:
-    bad = credentials(env, password=WRONG_PASSWORD)
-    assert [send_sign_in(env.client, bad).status_code for _ in range(5)] == [401] * 5
-    blocked = send_sign_in(env.client, credentials(env))  # even the right ones
-    assert outcome(blocked) == (429, "rate_limited")
-    assert blocked.headers["Retry-After"] == "300"
-    assert "set-cookie" not in blocked.headers
-    # token failures are counted apart
-    assert env.client.get("/devices", headers=BAD_TOKEN).status_code == 401
-    other = TestClient(env.client.app, base_url=ORIGIN, client=("192.0.2.11", 50000))
-    assert send_sign_in(other, credentials(env)).status_code == 200
+def test_sixth_attempt_is_429_with_retry_after(tmp_path: Path) -> None:
+    with running(tmp_path, rate_limit_per_window=5) as env:  # the token limit could be hit
+        bad = credentials(env, password=WRONG_PASSWORD)
+        assert [send_sign_in(env.client, bad).status_code for _ in range(5)] == [401] * 5
+        blocked = send_sign_in(env.client, credentials(env))  # even the right ones
+        assert outcome(blocked) == (429, "rate_limited")
+        assert blocked.headers["Retry-After"] == "300"
+        assert "set-cookie" not in blocked.headers
+        # token failures are counted apart
+        assert env.client.get("/devices", headers=BAD_TOKEN).status_code == 401
+        other = TestClient(env.client.app, base_url=ORIGIN, client=("192.0.2.11", 50000))
+        assert send_sign_in(other, credentials(env)).status_code == 200
 
 
 def shaped(**changed: Any) -> bytes:
@@ -265,6 +266,7 @@ BAD_SHAPES = {
     "huge_number": b"1" * 5000,
     "missing_key": json.dumps({"username": "alice", "password": WRONG_PASSWORD}).encode(),
     "extra_key": shaped(extra="x"),
+    "repeated_key": (b'{"username":"mallory","username":"alice","password":"x","code":"123456"}'),
     "number_code": shaped(code=123456),
     "null_password": shaped(password=None),
     "list_username": shaped(username=["alice"]),
@@ -273,19 +275,20 @@ BAD_SHAPES = {
 
 @pytest.mark.parametrize("case", list(BAD_SHAPES))
 def test_bad_shape_is_422_and_not_counted(
-    env: UiEnv, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    with monkeypatch.context() as patched:
-        calls = no_check(env, patched)
-        results = [send_sign_in(env.client, BAD_SHAPES[case]) for _ in range(6)]
-    assert calls == []
-    assert {outcome(result) for result in results} == {(422, "invalid_request")}
-    assert {r.json()["error"]["message"] for r in results} == {
-        "send username, password and code as text"
-    }
-    bad = credentials(env, password=WRONG_PASSWORD)
-    assert [send_sign_in(env.client, bad).status_code for _ in range(5)] == [401] * 5
-    assert env.client.get("/devices", headers=BAD_TOKEN).status_code == 401
+    with running(tmp_path, rate_limit_per_window=5) as env:  # the token limit could be hit
+        with monkeypatch.context() as patched:
+            calls = no_check(env, patched)
+            results = [send_sign_in(env.client, BAD_SHAPES[case]) for _ in range(6)]
+        assert calls == []
+        assert {outcome(result) for result in results} == {(422, "invalid_request")}
+        assert {r.json()["error"]["message"] for r in results} == {
+            "send username, password and code as text"
+        }
+        bad = credentials(env, password=WRONG_PASSWORD)
+        assert [send_sign_in(env.client, bad).status_code for _ in range(5)] == [401] * 5
+        assert env.client.get("/devices", headers=BAD_TOKEN).status_code == 401
 
 
 @pytest.mark.parametrize("framing", ["declared", "chunked"])
@@ -516,6 +519,35 @@ def test_feature_off_leaves_neighbouring_paths_alone(tmp_path: Path) -> None:
         result = env.client.get("/session/unknown")
         assert outcome(result) == (404, "not_found")
         assert "cache-control" not in result.headers
+
+
+BESIDE_THE_ROUTES = [
+    ("PUT", "/session"),
+    ("HEAD", "/session"),
+    ("OPTIONS", "/session"),
+    ("PATCH", "/session"),
+    ("GET", "/session/"),
+    ("DELETE", "/session/"),
+    ("GET", "/session/activity"),
+    ("PUT", "/session/activity"),
+    ("POST", "/session/activity/"),
+    ("GET", "/session/unknown"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), BESIDE_THE_ROUTES)
+def test_feature_off_is_identical_to_an_unregistered_path(
+    tmp_path: Path, method: str, path: str
+) -> None:
+    with running(tmp_path, login=False) as env:
+
+        def ask(where: str):
+            return env.client.request(method, where, follow_redirects=False)
+
+        never = ask("/sessionx" + path.removeprefix("/session"))
+        result = ask(path)
+        assert (result.status_code, result.content) == (404, never.content)
+        assert dict(result.headers) == dict(never.headers)  # also no no-store, no Location
 
 
 def test_feature_off_has_no_collectors_route(tmp_path: Path) -> None:

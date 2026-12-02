@@ -14,6 +14,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Request, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -32,6 +33,8 @@ _SESSION_ROUTES = (
     ("POST", "/session/activity"),
 )
 _SESSION_PATHS = frozenset(path for _, path in _SESSION_ROUTES)
+# with sign-in off, every other spelling stays "not found", as before these routes existed
+_BESIDE_PATHS = (*_SESSION_PATHS, *(f"{path}/" for path in _SESSION_PATHS))
 # a browser drops or replaces a __Host- cookie only when these are all given
 _COOKIE_FLAGS: dict[str, Any] = {
     "path": "/",
@@ -43,13 +46,20 @@ LOG = logging.getLogger("vigie_api")
 
 
 class NoStore:
-    """No cache may keep a session route's response, refusals made before it included."""
+    """No cache may keep a session route's response, refusals made before it included.
 
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
+    With `exact`, only the four (method, path) pairs that exist are covered.
+    """
+
+    def __init__(self, app: ASGIApp, exact: bool) -> None:
+        self.app, self.exact = app, exact
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("path") not in _SESSION_PATHS:
+        path = scope.get("path")
+        covered = (
+            (scope.get("method"), path) in _SESSION_ROUTES if self.exact else path in _SESSION_PATHS
+        )
+        if scope["type"] != "http" or not covered:
             await self.app(scope, receive, send)
             return
 
@@ -59,6 +69,13 @@ class NoStore:
             await send(message)
 
         await self.app(scope, receive, uncached)
+
+
+class _NotFound:
+    """Answers what an unregistered path answers. An ASGI app, so it takes every method."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        raise HTTPException(404, "Not Found")
 
 
 def _unreadable() -> ApiError:
@@ -78,10 +95,17 @@ async def _read_body(request: Request) -> bytes:
     return bytes(body)
 
 
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object, refused if a key repeats: two readers could pick different values."""
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("repeated key")
+    return dict(pairs)
+
+
 def _credentials(body: bytes) -> tuple[str, str, str]:
     """Username, password and code from a JSON object holding exactly those, all text."""
     try:
-        value = json.loads(body)
+        value = json.loads(body, object_pairs_hook=_no_repeats)
     except (ValueError, RecursionError):
         raise _unreadable() from None  # the parser's error holds the whole body
     if not isinstance(value, dict) or value.keys() != set(_FIELDS):
@@ -170,6 +194,8 @@ def _install_off(app: FastAPI) -> None:
 
     for method, path in _SESSION_ROUTES:
         app.add_api_route(path, signin_off, methods=[method], include_in_schema=False)
+    for path in _BESIDE_PATHS:  # after the exact routes, which match first; all methods
+        app.add_route(path, _NotFound(), include_in_schema=False)
 
 
 def install(
@@ -178,7 +204,7 @@ def install(
     authenticate: Callable[..., Any],
     get_inv: Callable[..., Any],
 ) -> None:
-    app.add_middleware(NoStore)
+    app.add_middleware(NoStore, exact=login is None)
     if login is None:
         _install_off(app)
         return
