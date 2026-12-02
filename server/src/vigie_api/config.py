@@ -40,6 +40,7 @@ class Settings:
     incident_snooze_max_s: int = INCIDENT_SNOOZE_MAX_S
     evidence_cap: int = EVIDENCE_CAP_BYTES
     evidence_rng: Callable[[int], bytes] = secrets.token_bytes  # per-export salt source
+    ui_login_file: Path | None = None  # web UI accounts file; None = sign-in off
 
     def __post_init__(self) -> None:
         if min(self.max_body_bytes, self.rate_limit_per_window, self.rate_limit_window_s) < 1:
@@ -88,4 +89,5 @@ class Settings:
             incident_snooze_max_s=int(
                 source.get("VIGIE_API_INCIDENT_SNOOZE_MAX_S", INCIDENT_SNOOZE_MAX_S)
             ),
+            ui_login_file=_opt_path(source.get("VIGIE_UI_LOGIN_FILE")),
         )

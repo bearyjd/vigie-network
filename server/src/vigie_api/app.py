@@ -23,6 +23,8 @@ from vigie_api import (
     monitoring,
     probes,
     tokens,
+    ui_access,
+    ui_routes,
     writes,
 )
 from vigie_api.bodylimit import BodyLimitMiddleware
@@ -58,6 +60,7 @@ from vigie_api.models import (
 )
 from vigie_api.ratelimit import FailureLimiter
 from vigie_api.schema import open_inventory_ro, open_overrides
+from vigie_api.ui_login import load_login
 from vigie_api.ui_static import mount_ui
 from vigie_ingest.db import iso_utc
 from vigie_ingest.keeper import Keeper
@@ -118,6 +121,8 @@ def create_app(settings: Settings, clock: Callable[[], float] = time.time) -> Fa
         openapi_url=None,
     )
     app.state.settings = settings
+    login_file = settings.ui_login_file  # a bad file stops startup before anything is written
+    app.state.ui_login = None if login_file is None else load_login(login_file, clock)
     token_limit = RateLimiter(settings.rate_limit_per_window, settings.rate_limit_window_s, clock)
     failure_limit = FailureLimiter(
         settings.rate_limit_per_window, settings.rate_limit_window_s, clock
@@ -161,6 +166,14 @@ def create_app(settings: Settings, clock: Callable[[], float] = time.time) -> Fa
         that does present a plausible token costs a single indexed lookup, so that a valid token
         keeps working from a shared (NAT / dual-stack) address.
         """
+        if app.state.ui_login is not None and "authorization" not in request.headers:
+            if (found := ui_access.authorize(request, app.state.ui_login)) is None:
+                raise _unauthorized()  # counts against no limiter and opens no database
+            principal, request.state.session = found
+            if not ui_access.is_sign_out(request) and not token_limit.allow(principal.token_id):
+                raise _rate_limited(settings.rate_limit_window_s)
+            request.state.authenticated = True
+            return principal
         source = request.client.host if request.client else "unknown"
         wait = failure_limit.retry_after(source)
         presented = _bearer(authorization)
@@ -816,4 +829,5 @@ def create_app(settings: Settings, clock: Callable[[], float] = time.time) -> Fa
 
     evidence_routes.install(app, settings, clock, (get_inv, get_ov, writer), _errors)
     essential_routes.install(app, clock, (get_inv, get_ov, authenticate, writer), _errors)
+    ui_routes.install(app, app.state.ui_login, authenticate, get_inv)
     return app

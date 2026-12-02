@@ -26,6 +26,7 @@ from vigie_pipeline.monitoring_identity import LineageUnavailable, lineage
 LOG = logging.getLogger("vigie_api")
 MAX_MACS = 64
 MAX_ALIASES = 256
+MAX_LISTED_COLLECTORS = 100
 # The exact form the ingest writes to batches.received_at, so text comparison is chronological.
 _RECEIVED_AT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 MAX_FUTURE_S = 86400
@@ -158,6 +159,15 @@ def page(scope, collector, device, start, end, limit, cursor, now):
         else None
     )
     return after, stop, token
+
+
+def reporting_collectors(inv) -> list[str]:
+    """Ids of the collectors that have reported and are not revoked, in order, bounded."""
+    rows = inv.execute(
+        "SELECT id FROM collectors WHERE revoked=0 AND last_seq>0 ORDER BY id LIMIT ?",
+        (MAX_LISTED_COLLECTORS,),
+    )
+    return [row[0] for row in rows]
 
 
 def collector_summary(inv, collector, since=None):

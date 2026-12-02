@@ -1,6 +1,7 @@
 # PRP 005: web UI sign-in with accounts and a second factor
 
-Status: approved by the owner on 2026-11-30. Nothing is built.
+Status: approved by the owner on 2026-11-30. PR 1 (accounts and command) and PR 2 (server
+sign-in and sessions) are built; the page and the deployment settings are not.
 
 Lines marked **(proposed)** were the author's calls, approved with the document. The rest the owner asked
 for or chose.

@@ -47,6 +47,17 @@ class FailureLimiter:
                 return None
             return max(1, math.ceil(hits[0] + self._window - now))
 
+    def has_failures(self, source: str) -> bool:
+        """Whether any failure of this source is still inside the window."""
+        key = source_key(source)
+        now = self._clock()
+        with self._lock:
+            hits = self._hits.get(key)
+            if hits is None:
+                return False
+            self._expire(hits, now)
+            return bool(hits)
+
     def record(self, source: str) -> None:
         key = source_key(source)
         now = self._clock()
